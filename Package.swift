@@ -28,7 +28,8 @@ let package = Package(
             exclude: ["Resources/AppIcon.icns"],
             resources: [
                 .process("Resources"),
-            ]
+            ],
+            swiftSettings: [.define("DROPSHELF_PUBLIC_RELEASE")]
         ),
         .testTarget(
             name: "ShelfDemoTests",

@@ -33,11 +33,9 @@ SPARKLE_FEED_URL="https://raw.githubusercontent.com/giteshkukreja19/DropShelf/ma
 APP_NAME="DropShelf"
 BIN_NAME="ShelfDemo"
 BUNDLE_ID="com.boski.dropshelf"
-# VERSION drives both CFBundleShortVersionString and CFBundleVersion so the
-# value Sparkle compares (sparkle:version vs CFBundleVersion) lines up with
-# the same dotted form we publish in appcast.xml.
-VERSION="2.6.5"
-BUILD_VERSION="2.6.5"
+# Public display version and monotonically increasing Sparkle build number.
+VERSION="2.5.0"
+BUILD_VERSION="2.6.6"
 MIN_OS="13.0"
 
 # Fail before compiling if no valid persistent signing identity is available.
@@ -56,11 +54,7 @@ else
 fi
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
-echo "==> Regenerating AppIcon.icns"
-ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
-swift scripts/make-icon.swift "${ICONSET_TMP}"
-iconutil -c icns -o "Sources/${BIN_NAME}/Resources/AppIcon.icns" "${ICONSET_TMP}"
-rm -rf "${ICONSET_TMP%/*}"
+echo "==> Using original v2.2.0 release icon (no regeneration)"
 
 echo "==> Building release binary"
 HOST_ARCH="$(uname -m)"
@@ -84,7 +78,14 @@ if [[ "$UNIVERSAL" == 1 ]]; then
   ARCHES+=("$OTHER_ARCH")
 fi
 verify_arch() {
-  if ! /usr/bin/lipo -verify_arch "${ARCHES[@]}" "$1"; then
+  local arch
+  for arch in "${ARCHES[@]}"; do
+    /usr/bin/lipo -verify_arch "$arch" "$1" || {
+      echo "ERROR: Missing architecture $arch: $1" >&2
+      exit 1
+    }
+  done
+  if false; then
     echo "ERROR: Missing required architecture (${ARCHES[*]}): $1" >&2
     exit 1
   fi
@@ -155,6 +156,11 @@ if [ -d "Sources/${BIN_NAME}/Resources" ]; then
   cp -R "Sources/${BIN_NAME}/Resources/." "${APP_DIR}/Contents/Resources/" 2>/dev/null || true
 fi
 
+# Use a distinct bundle resource name to avoid the previous icon cache.
+cp "Sources/${BIN_NAME}/Resources/AppIcon.icns" "${APP_DIR}/Contents/Resources/DropShelfPublic250.icns"
+cmp "Sources/${BIN_NAME}/Resources/AppIcon.icns" "${APP_DIR}/Contents/Resources/DropShelfPublic250.icns"
+rm -f "${APP_DIR}/Contents/Resources/AppIcon.icns"
+
 # Keep SwiftPM resources in the conventional signed app resource directory.
 echo "==> Embedding SwiftPM resource bundle"
 RESOURCE_BUNDLE="${BUILD_DIR}/${BIN_NAME}_${BIN_NAME}.bundle"
@@ -190,7 +196,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>${APP_NAME}</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconFile</key><string>DropShelfPublic250</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>${APP_NAME}</string>
@@ -215,16 +221,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "==> Embedding BSD-licensed Now Playing adapter"
-ADAPTER_TMP="$(mktemp -d)"
-/usr/bin/unzip -q scripts/third-party/MediaRemoteAdapter.zip -d "$ADAPTER_TMP"
-mkdir -p "${APP_DIR}/Contents/Resources/MediaRemoteAdapter"
-/usr/bin/ditto "$ADAPTER_TMP/MediaRemoteAdapter.framework" "${APP_DIR}/Contents/Frameworks/MediaRemoteAdapter.framework"
-cp "$ADAPTER_TMP/mediaremote-adapter.pl" "$ADAPTER_TMP/LICENSE" "${APP_DIR}/Contents/Resources/MediaRemoteAdapter/"
-rm -rf "$ADAPTER_TMP"
-verify_arch "${APP_DIR}/Contents/Frameworks/MediaRemoteAdapter.framework/MediaRemoteAdapter"
-codesign --force --sign "$SIGN_IDENTITY" "${APP_DIR}/Contents/Frameworks/MediaRemoteAdapter.framework"
-codesign --verify --strict "${APP_DIR}/Contents/Frameworks/MediaRemoteAdapter.framework"
+# Dynamic Island is paused in this public release; no media adapter is bundled.
 
 echo "==> Verifying packaged Mach-O architectures (${ARCHES[*]})"
 while IFS= read -r -d '' binary; do

@@ -27,3 +27,6 @@ build.log
 *.zip
 *.tar.gz
 .DS_Store
+
+.build-universal/
+dist/

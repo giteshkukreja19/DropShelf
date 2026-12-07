@@ -569,6 +569,7 @@ import QuartzCore
     }
     private init(_ url:URL,workspace:ShelfVideoWorkspace,completion:@escaping(URL)->Void){source=url;self.workspace=workspace;self.completion=completion;super.init()}
     static func supports(_ url: URL) -> Bool {
+        guard ShelfReleasePolicy.videoEditor else { return false }
         let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
         return type?.conforms(to: .movie) == true
     }
@@ -576,6 +577,7 @@ import QuartzCore
     @Published private(set) var captionPanelRequest = UUID()
     private(set) var opensCaptions = false
     static func open(_ urls: [URL], captions: Bool = false, completion: @escaping (URL) -> Void) {
+        guard ShelfReleasePolicy.videoEditor else { return }
         guard let url=urls.first(where:{supports($0)}) else{ShelfDataLocation.alert("Edit Video", "Select at least one video to establish the project canvas.");return}
         guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else {
             ShelfDataLocation.alert("Edit Video", "The video is missing or cannot be read."); return

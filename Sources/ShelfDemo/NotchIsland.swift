@@ -310,7 +310,7 @@ import QuartzCore
         if #available(macOS 15.0, *), let recorder = ShelfScreenRecorder.existing { return recorder.recording || recorder.countdownRemaining > 0 }
         return false
     }
-    var enabled: Bool { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+    var enabled: Bool { ShelfReleasePolicy.islandEnabled() }
     func flag(_ key: String, default fallback: Bool = true) -> Bool { UserDefaults.standard.object(forKey: "shelf.notchIsland." + key) as? Bool ?? fallback }
     private func delay(_ key: String, fallback: Double) -> Double { min(2, max(0, (UserDefaults.standard.object(forKey: "shelf.notchIsland." + key) as? NSNumber)?.doubleValue ?? fallback)) }
     func number(_ key: String, fallback: Double, range: ClosedRange<Double>) -> Double {

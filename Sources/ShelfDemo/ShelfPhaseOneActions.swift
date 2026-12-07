@@ -40,7 +40,7 @@ import UniformTypeIdentifiers
         if exts.isSubset(of: ["csv","tsv","xls","ods","numbers"]) { result.append("Convert Spreadsheet to XLSX…") }
         if exts.isSubset(of: ShelfDocumentFormats.sources), !exts.contains("docx") { result.append("Convert Document to DOCX…") }
         if exts.isSubset(of: ["key","ppt","odp"]) { result.append("Convert Presentation to PPTX…") }
-        if exts.isSubset(of: ["mov","mp4","m4v"]) && urls.count == 1 { result.append("Remove Silent Parts…") }
+        if ShelfReleasePolicy.videoEditor && exts.isSubset(of: ["mov","mp4","m4v"]) && urls.count == 1 { result.append("Remove Silent Parts…") }
         return result
     }
     static func append(to menu: NSMenu, urls: [URL], target: AnyObject, selector: Selector) {

@@ -208,6 +208,7 @@ enum ShelfRecordingEditor {
     private let completion: (URL) -> Void
     private init(_ source: URL, completion: @escaping (URL) -> Void) { self.source = source; self.completion = completion }
     static func open(_ source: URL, shelfID: UUID? = nil, completion: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }) {
+        guard ShelfReleasePolicy.videoEditor else { return }
         if let shelfID {
             ShelfToolRouter.openEmbedded(shelfID: shelfID, urls: [source]) { close in
                 let editor = ShelfSilenceEditor(source, completion: completion)

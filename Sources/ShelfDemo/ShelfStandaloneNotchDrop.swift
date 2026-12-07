@@ -18,7 +18,7 @@ final class ShelfStandaloneNotchDrop {
         return NSRect(x: center - width / 2, y: screen.frame.maxY - screen.safeAreaInsets.top - 5, width: width, height: screen.safeAreaInsets.top + 5)
     }
     private var enabled: Bool {
-        (UserDefaults.standard.object(forKey: "shelf.notchIsland.dropEnabled") as? Bool ?? true) && !NotchIsland.shared.enabled
+        (UserDefaults.standard.object(forKey: "shelf.notchIsland.dropEnabled") as? Bool ?? true) && !ShelfReleasePolicy.islandEnabled()
     }
     func claims(_ point: NSPoint) -> Bool { enabled && panel?.isVisible == true && (targetFrame?.contains(point) ?? false) }
     @discardableResult

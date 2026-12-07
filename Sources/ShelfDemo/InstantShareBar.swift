@@ -8,7 +8,7 @@ enum InstantActionCategory: String, CaseIterable {
         switch self {
         case .general: return [.airDrop, .messages, .mail, .whatsApp, .googleDriveLink, .iCloudUpload, .oneDriveLink, .cleanApplication]
         case .pdf: return [.airDrop, .messages, .mail, .whatsApp, .compressPDF, .mergePDF, .googleDriveLink, .iCloudUpload, .oneDriveLink]
-        case .image: return [.airDrop, .messages, .mail, .whatsApp, .enhance, .imageEditor, .googleDriveLink, .iCloudUpload, .oneDriveLink]
+        case .image: return [.airDrop, .messages, .mail, .whatsApp, .enhance, .imageEditor, .googleDriveLink, .iCloudUpload, .oneDriveLink].filter { ShelfReleasePolicy.imageEditor || $0 != .imageEditor }
         }
     }
 }

@@ -65,7 +65,7 @@ struct ShelfQuickGuideView: View {
         ("Keyboard shortcuts", "Settings → General → Keyboard shortcuts → Edit. Customize or disable shortcuts for new shelf, clipboard, capture, recording and cleaning. Conflicting DropShelf shortcuts are rejected."),
         ("Storage, retention, startup and language", "In General, choose shelf data location, expiry, app language and launch at login. Set menu bar icon style and Dock/menu visibility."),
         ("About & Updates", "Check for updates, configure automatic checking, reopen Quick Guide and read What's New for this version.")
-    ]
+    ].filter { ShelfReleasePolicy.videoEditor || $0.0 != "Video trimming / Remove Silent Parts" }
     private let changes: [(String, String)] = [
         ("Capture Studio", "Improved recording controls, camera preview and permission handling."),
         ("Spark", "Customizable quick actions for general files, PDFs and images, with up to four shortcuts."),

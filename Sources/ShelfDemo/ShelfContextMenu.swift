@@ -44,6 +44,7 @@ final class ShelfItemActions: NSObject {
     }
     @objc func playInIsland() {
         guard selectedItems.count == 1, let url = item.fileURL else { return }
+        guard ShelfReleasePolicy.dynamicIsland else { return }
         NotchIsland.shared.load(url)
     }
 
@@ -384,7 +385,7 @@ enum ShelfContextMenu {
             let edit = NSMenuItem(title: title, action: #selector(ShelfItemActions.editImagePreview), keyEquivalent: "")
             edit.target = actions; edit.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil); menu.addItem(edit)
         }
-        if selectedItems.count == 1, NotchIsland.shared.enabled, let url = item.fileURL,
+        if selectedItems.count == 1, ShelfReleasePolicy.islandEnabled(), let url = item.fileURL,
            let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audio) || type.conforms(to: .movie) {
             let play = NSMenuItem(title: "Play in Dynamic Island", action: #selector(ShelfItemActions.playInIsland), keyEquivalent: "")
             play.target = actions; play.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: nil); menu.addItem(play)

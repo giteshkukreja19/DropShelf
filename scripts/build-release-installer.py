@@ -12,6 +12,11 @@ def main():
     with (app/'Contents/Info.plist').open('rb') as f: info=plistlib.load(f)
     version=info.get('CFBundleShortVersionString','')
     if info.get('CFBundleIdentifier')!='com.boski.dropshelf' or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version): raise RuntimeError('Expected a versioned main DropShelf app')
+    if version == '2.5.0':
+        expected = Path(__file__).resolve().parent.parent/'Sources/ShelfDemo/Resources/AppIcon.icns'
+        packaged = app/'Contents/Resources/DropShelfPublic250.icns'
+        if info.get('CFBundleIconFile') != 'DropShelfPublic250' or not packaged.is_file() or packaged.read_bytes() != expected.read_bytes():
+            raise RuntimeError('Public app icon mismatch. Rebuild the app before packaging.')
     run('codesign','--verify','--deep','--strict',app)
     out=Path(sys.argv[2]).resolve()
     out.parent.mkdir(parents=True,exist_ok=True)
@@ -20,7 +25,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='installer-',dir=out.parent) as tmp:
         work=Path(tmp); rw=work/'layout.dmg'; candidate=work/'final.dmg'; stage=work/'contents'; stage.mkdir()
         run('ditto',app,stage/'DropShelf.app'); (stage/'Applications').symlink_to('/Applications')
-        bg=stage/'.background'; bg.mkdir(); shutil.copy2(Path(__file__).with_name('installer-background.png'),bg/'installer.png')
+        bg=stage/'.background'; bg.mkdir()
+        run('swift',Path(__file__).with_name('render-installer-background.swift'),version,bg/'installer.png')
         # Let hdiutil size the image from its contents instead of imposing 128 MB.
         run('hdiutil','create','-volname',vol,'-srcfolder',stage,'-format','UDRW','-fs','HFS+',rw)
         data=plistlib.loads(run('hdiutil','attach','-nobrowse','-plist',rw,stdout=subprocess.PIPE).stdout)

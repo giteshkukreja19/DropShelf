@@ -87,7 +87,7 @@ final class ShelfImageEditModelTests: XCTestCase {
         let name = "ShelfImageEditorTest-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName:name) }
-        XCTAssertTrue(ShelfImageEditorPreferences.enabled(defaults))
+        XCTAssertEqual(ShelfImageEditorPreferences.enabled(defaults), ShelfReleasePolicy.imageEditor)
         XCTAssertTrue(ShelfImageEditorPreferences.repair(defaults))
         XCTAssertFalse(ShelfImageEditorPreferences.fit(defaults))
         defaults.set(false,forKey:ShelfImageEditorPreferences.enabledKey)
@@ -101,10 +101,10 @@ final class ShelfImageEditModelTests: XCTestCase {
         let name = "ShelfSparkTest-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        XCTAssertTrue(InstantActionCategory.image.actions.contains(.imageEditor))
+        XCTAssertEqual(InstantActionCategory.image.actions.contains(.imageEditor), ShelfReleasePolicy.imageEditor)
         XCTAssertFalse(InstantActionSelection.selected(.image, defaults: defaults).contains(.imageEditor))
         InstantActionSelection.save([.airDrop, .messages, .mail, .imageEditor], category: .image, defaults: defaults)
-        XCTAssertEqual(InstantActionSelection.selected(.image, defaults: defaults), [.airDrop, .messages, .mail, .imageEditor])
+        XCTAssertEqual(InstantActionSelection.selected(.image, defaults: defaults), ShelfReleasePolicy.imageEditor ? [.airDrop, .messages, .mail, .imageEditor] : [.airDrop, .messages, .mail])
     }
 }
 

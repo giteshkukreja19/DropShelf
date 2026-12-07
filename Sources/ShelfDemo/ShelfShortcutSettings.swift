@@ -16,7 +16,7 @@ enum ShelfShortcut: String, CaseIterable, Identifiable {
     var enabled: Bool {
         if isScreenshot && UserDefaults.standard.object(forKey: "screenshots.enabled") as? Bool == false { return false }
         if self == .keyboardCleaning && !KeyboardCleaningController.enabled { return false }
-        if self == .islandTimer && (!UserDefaults.standard.bool(forKey: "shelf.notchIsland.enabled") || UserDefaults.standard.object(forKey: "shelf.notchIsland.timerEnabled") as? Bool == false) { return false }
+        if self == .islandTimer && (!ShelfReleasePolicy.islandEnabled() || UserDefaults.standard.object(forKey: "shelf.notchIsland.timerEnabled") as? Bool == false) { return false }
         if isScreenshot && UserDefaults.standard.string(forKey: prefix + ".key") == nil { return false }
         if self == .recordingControls && !UserDefaults.standard.bool(forKey: "recorder.featureEnabled") { return false }
         return UserDefaults.standard.object(forKey: prefix + ".enabled") as? Bool ?? (self != .commandBar && self != .clipboardHistory)
@@ -46,7 +46,7 @@ struct ShelfShortcutSettings: View {
     @State private var message = ""
     @Environment(\.colorScheme) private var colorScheme
     private var shortcuts: [ShelfShortcut] {
-        ShelfShortcut.allCases.filter { (selectedShortcut == nil || $0 == selectedShortcut) && (!onlyScreenshots || $0.isScreenshot) && ($0 != .keyboardCleaning || KeyboardCleaningController.enabled) && ($0 != .islandTimer || UserDefaults.standard.bool(forKey: "shelf.notchIsland.enabled")) }
+        ShelfShortcut.allCases.filter { (selectedShortcut == nil || $0 == selectedShortcut) && (!onlyScreenshots || $0.isScreenshot) && ($0 != .keyboardCleaning || KeyboardCleaningController.enabled) && ($0 != .islandTimer || ShelfReleasePolicy.islandEnabled()) }
     }
     var body: some View {
         let _ = revision
@@ -76,7 +76,7 @@ struct ShelfShortcutSettings: View {
             HStack {
                 Button("Restore Defaults") {
                     stop()
-                    for shortcut in ShelfShortcut.allCases.filter({ (selectedShortcut == nil || $0 == selectedShortcut) && (!onlyScreenshots || $0.isScreenshot) }) { for suffix in [".key", ".flags", ".enabled", ".keyCode"] { UserDefaults.standard.removeObject(forKey: shortcut.prefix + suffix) } }
+                    for shortcut in ShelfShortcut.allCases.filter({ (selectedShortcut == nil || $0 == selectedShortcut) && (!onlyScreenshots || $0.isScreenshot) && (ShelfReleasePolicy.dynamicIsland || $0 != .islandTimer) }) { for suffix in [".key", ".flags", ".enabled", ".keyCode"] { UserDefaults.standard.removeObject(forKey: shortcut.prefix + suffix) } }
                     revision += 1; message = ""
                 }.buttonStyle(ShelfSmallButton())
                 Spacer()

@@ -333,7 +333,7 @@ struct SettingsView: View {
     @AppStorage(ShelfCustomAction.key) private var customActionLayoutData = Data()
     @State private var settingsQuery = ""
     @State private var searchFocusRequest = 0
-    private var sections: [String] { ["Shelf Activation", "Shelf Interaction", "General", "Cloud Sharing", "Custom Actions", "Instant Actions"] + (notchIslandEnabled ? ["Dynamic Island"] : []) + ["File & Tools", "Capture Studio", "About & Updates"] }
+    private var sections: [String] { ["Shelf Activation", "Shelf Interaction", "General", "Cloud Sharing", "Custom Actions", "Instant Actions"] + (ShelfReleasePolicy.dynamicIsland && notchIslandEnabled ? ["Dynamic Island"] : []) + ["File & Tools", "Capture Studio", "About & Updates"] }
     private let iconOrder = ["Shelf Activation", "Shelf Interaction", "General", "Cloud Sharing", "Custom Actions", "Instant Actions", "File & Tools", "Capture Studio", "About & Updates", "Dynamic Island", "Permissions"]
     private let symbols = ["cursorarrow", "rectangle.on.rectangle", "gearshape", "cloud", "slider.horizontal.3", "bolt", "doc.text", "video", "info.circle", "capsule", "checkmark.shield"]
     var body: some View {
@@ -576,28 +576,32 @@ struct SettingsView: View {
                             }
 
                             } right: {
-                            settingsGroup("Dynamic Island") {
-                                settingsToggle("Enable Dynamic Island", isOn: $notchIslandEnabled)
-                                    .onChange(of: notchIslandEnabled) { enabled in
-                                        if enabled { NotchIsland.shared.start() } else { NotchIsland.shared.hide() }
+                            if ShelfReleasePolicy.dynamicIsland {
+                                settingsGroup("Dynamic Island") {
+                                    settingsToggle("Enable Dynamic Island", isOn: $notchIslandEnabled)
+                                        .onChange(of: notchIslandEnabled) { enabled in
+                                            if enabled { NotchIsland.shared.start() } else { NotchIsland.shared.hide() }
+                                        }
+                                    if notchIslandEnabled {
+                                        Divider()
+                                        HStack {
+                                            Label("Notch controls", systemImage: "capsule")
+                                            Spacer()
+                                            Button("Launch…") { NotchIsland.shared.show(expanded: true) }
+                                            Button("Collapse") { NotchIsland.shared.setExpanded(false) }
+                                        }
+                                        Divider()
+                                        HStack { Text("Dynamic Island settings"); Spacer(); Button("Open…") { section = "Dynamic Island" } }
                                     }
-                                if notchIslandEnabled {
-                                    Divider()
-                                    HStack {
-                                        Label("Notch controls", systemImage: "capsule")
-                                        Spacer()
-                                        Button("Launch…") { NotchIsland.shared.show(expanded: true) }
-                                        Button("Collapse") { NotchIsland.shared.setExpanded(false) }
-                                    }
-                                    Divider()
-                                    HStack { Text("Dynamic Island settings"); Spacer(); Button("Open…") { section = "Dynamic Island" } }
                                 }
                             }
-                            settingsGroup("Smart Image Editor") {
-                                settingsToggle("Enable Smart Image Editor", isOn: $imageEditorEnabled)
-                                if imageEditorEnabled {
-                                    Divider()
-                                    HStack { Text("Open image or project"); Spacer(); Button("Open…") { ShelfBasicImageEditor.chooseImage() } }
+                            if ShelfReleasePolicy.imageEditor {
+                                settingsGroup("Smart Image Editor") {
+                                    settingsToggle("Enable Smart Image Editor", isOn: $imageEditorEnabled)
+                                    if imageEditorEnabled {
+                                        Divider()
+                                        HStack { Text("Open image or project"); Spacer(); Button("Open…") { ShelfBasicImageEditor.chooseImage() } }
+                                    }
                                 }
                             }
                             settingsGroup("Keyboard Cleaning") {
@@ -617,7 +621,7 @@ struct SettingsView: View {
 
                             }
                         case "Dynamic Island":
-                            if notchIslandEnabled { islandSettings }
+                            if ShelfReleasePolicy.dynamicIsland && notchIslandEnabled { islandSettings }
 
                         case "Capture Studio":
                             ShelfCaptureStudioTabs()
@@ -1192,7 +1196,7 @@ struct SettingsView: View {
                 ShelfSettingsInfo(message: "Drag files from Finder to the notch. Works independently of Dynamic Island.")
 
                 settingsToggle("Drop to notch", isOn: $islandDropEnabled)
-                
+
             }
             if islandDropEnabled {
                 Divider()
@@ -1238,7 +1242,7 @@ struct SettingsView: View {
                         fixedExpandedSize = enabled
                     }
                 ))
-                
+
             }
             if fixedExpandedSize, let size = ShelfExpandedGeometry.decode(fixedExpandedDimensions) {
                 HStack {
@@ -1274,7 +1278,7 @@ struct SettingsView: View {
                 ShelfSettingsInfo(message: "Glide to the selected position on the current display after the first file is added. Existing shelves stay in place.")
 
                 choice("Move shelf to", selection: $autoParkPosition, options: ShelfScreenPosition.allCases.map { ($0.rawValue, $0.rawValue) }).disabled(!autoParkTopRight)
-                
+
             }
             Divider()
             HStack { ShelfSettingsInfo(message: L("settings.collapse.description")); settingsToggle(L("Collapse expanded shelf when clicking outside"), isOn: $closeOnOutsideClick) }
@@ -1394,7 +1398,7 @@ struct SettingsView: View {
                 showInMenuBar = value
                 (NSApp.delegate as? AppDelegate)?.applyGeneralAppearance()
             })).disabled(!showInDock)
-                
+
             }
             Divider()
             choice("Menu bar icon", selection: $menuBarIconStyle, options: ["Traditional", "Stack", "Filled"].map { ($0, $0) })

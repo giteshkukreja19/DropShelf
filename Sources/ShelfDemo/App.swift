@@ -353,15 +353,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if offset + 12 < urls.count { try? await Task.sleep(nanoseconds: 10_000_000) }
             }
             if !self.manager.items(of: id).isEmpty, self.panels[id]?.isVisible != true { self.openPanel(for: id, nearCursor: false) }
-            if !urls.isEmpty { NotchIsland.shared.notifyWorkflow("Folder monitoring", detail: "\(urls.count) file(s) detected") }
+            if ShelfReleasePolicy.dynamicIsland && !urls.isEmpty { NotchIsland.shared.notifyWorkflow("Folder monitoring", detail: "\(urls.count) file(s) detected") }
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Scratch cleanup is off the UI thread and leases exclude active editors.
-        Task.detached(priority: .utility) { ShelfVideoWorkspace.cleanAbandoned() }
+        if ShelfReleasePolicy.videoEditor { Task.detached(priority: .utility) { ShelfVideoWorkspace.cleanAbandoned() } }
         restartFolderMonitoring()
-        NotchIsland.shared.start()
+        if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.start() }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         pressure.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
@@ -455,15 +455,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.showDuplicateToast(for: shelfID)
             }
 
-        islandProgressCancellable = Publishers.CombineLatest(conversionService.$progress, ocrService.$progress)
-            .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)
-            .sink { conversion, ocr in NotchIsland.shared.updateProgress(conversion: conversion, ocr: ocr) }
+        if ShelfReleasePolicy.dynamicIsland {
+            islandProgressCancellable = Publishers.CombineLatest(conversionService.$progress, ocrService.$progress)
+                .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)
+                .sink { conversion, ocr in NotchIsland.shared.updateProgress(conversion: conversion, ocr: ocr) }
+        }
 
         conversionCompletedCancellable = conversionService.completed
             .sink { [weak self] (url, shelfID) in
                 guard let self else { return }
                 self.manager.addFile(url: url, to: shelfID)
-                NotchIsland.shared.notifyWorkflow("Conversion finished", detail: url.lastPathComponent)
+                if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.notifyWorkflow("Conversion finished", detail: url.lastPathComponent) }
             }
 
         conversionFailedCancellable = conversionService.failed
@@ -476,13 +478,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ocrCompletedSearchableCancellable = ocrService.completedSearchable
             .sink { [weak self] (url, shelfID) in
                 self?.manager.addFile(url: url, to: shelfID)
-                NotchIsland.shared.notifyWorkflow("Searchable PDF ready", detail: url.lastPathComponent)
+                if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.notifyWorkflow("Searchable PDF ready", detail: url.lastPathComponent) }
             }
 
         ocrCompletedExtractedCancellable = ocrService.completedExtracted
             .sink { [weak self] (text, shelfID) in
                 self?.manager.addText(text, to: shelfID)
-                NotchIsland.shared.notifyWorkflow("Text extracted", detail: "Added to shelf")
+                if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.notifyWorkflow("Text extracted", detail: "Added to shelf") }
             }
 
         ocrFailedCancellable = ocrService.failed
@@ -1122,7 +1124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     clipboardChangeCount = pb.changeCount
                 }
                 openPanel(for: clipboardID, nearCursor: true)
-                NotchIsland.shared.notifyWorkflow("Screen text captured", detail: "Added to Clipboard Shelf")
+                if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.notifyWorkflow("Screen text captured", detail: "Added to Clipboard Shelf") }
                 if let notice = text.notice { showConversionFailureToast(message: notice) }
                 else { showConversionFailureToast(message: "OCR text saved to Clipboard Shelf") }
             } catch let error as OCRError {
@@ -1169,7 +1171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Shake
 
     private func handleShake() {
-        guard !manager.isDragging, !DragInitiatorView.hasActiveDrag, !NotchIsland.shared.claimsDropLocation(NSEvent.mouseLocation), !ShelfStandaloneNotchDrop.shared.claims(NSEvent.mouseLocation) else { return }
+        guard !manager.isDragging, !DragInitiatorView.hasActiveDrag, (!ShelfReleasePolicy.dynamicIsland || !NotchIsland.shared.claimsDropLocation(NSEvent.mouseLocation)), !ShelfStandaloneNotchDrop.shared.claims(NSEvent.mouseLocation) else { return }
         // Ignore further shakes while a shake-created shelf is still pending.
         // Otherwise rapid shakes pile up panels and only the latest one's
         // release watcher survives, leaving earlier empties on screen.
@@ -1899,7 +1901,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.removeObserver(self, name: .shelfToolLifecycleChanged, object: nil)
         memoryPressureSource?.cancel(); memoryPressureSource = nil
         ShelfScreenshots.shared.cancel()
-        NotchIsland.shared.hide()
+        if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.hide() }
         ShelfStandaloneNotchDrop.shared.hide()
         KeyboardCleaningController.shared.stop()
         folderMonitor.stop()
@@ -1954,7 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .clipboard: newShelfFromClipboardAction()
             case .capture: captureScreenTextAction()
             case .keyboardCleaning: openKeyboardCleaning()
-            case .islandTimer: NotchIsland.shared.showTimerSetup()
+            case .islandTimer: if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.showTimerSetup() }
             case .recordingControls:
                 if #available(macOS 15.0, *) { ShelfScreenRecorder.shared.openLauncher() }
             case .stopRecording:

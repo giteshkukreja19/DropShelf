@@ -74,6 +74,7 @@ import CoreVideo
         return seconds >= 3600 ? String(format: "%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60) : String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
     func editLastRecording() {
+        guard ShelfReleasePolicy.videoEditor else { return }
         if let lastRecording { ShelfSilenceEditor.open(lastRecording); return }
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie]; panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url { ShelfSilenceEditor.open(url) }
@@ -82,7 +83,7 @@ import CoreVideo
     // nested AppKit modal loop from a SwiftUI settings button.
     private var videoPicker: NSOpenPanel?
     func openVideoEditor() {
-        guard !busy else { return }
+        guard ShelfReleasePolicy.videoEditor, !busy else { return }
         if let videoPicker { videoPicker.makeKeyAndOrderFront(nil); return }
         let panel = NSOpenPanel()
         panel.title = "Edit Video"
@@ -223,7 +224,7 @@ import CoreVideo
     }
     func beginFromLauncher() async {
         guard UserDefaults.standard.bool(forKey: "recorder.featureEnabled"), !busy, launcher != nil else { return }
-        guard !ShelfFaceAssist.shared.busy else { ShelfDataLocation.alert("Authentication in progress", "Finish the DropShelf verification before preparing a recording."); return }
+        guard !ShelfReleasePolicy.dynamicIsland || !ShelfFaceAssist.shared.busy else { ShelfDataLocation.alert("Authentication in progress", "Finish the DropShelf verification before preparing a recording."); return }
         busy = true
         skipCameraForTake = false
         defer { busy = false }
@@ -263,7 +264,7 @@ import CoreVideo
     }
     func start() async {
         guard UserDefaults.standard.bool(forKey: "recorder.featureEnabled"), !busy, controls != nil, !ShelfScreenshots.shared.busy, !ShelfCaptureSelection.isSelecting else { return }
-        guard !ShelfFaceAssist.shared.busy else { ShelfDataLocation.alert("Authentication in progress", "Finish the DropShelf verification before recording."); return }
+        guard !ShelfReleasePolicy.dynamicIsland || !ShelfFaceAssist.shared.busy else { ShelfDataLocation.alert("Authentication in progress", "Finish the DropShelf verification before recording."); return }
         busy = true
         generation = UUID()
         let take = generation
@@ -394,17 +395,19 @@ import CoreVideo
                 guard excludedWindows.count == excludedIDs.count else {
                     throw failure("Could not exclude recording controls. Recording was not started. Please retry.")
                 }
-                let island = NotchIsland.shared
-                let overlayID = island.overlayWindowID
-                // Optional overlay exclusion must never prevent recording from starting.
-                // If it cannot be resolved, hide the island until this capture ends.
-                var excludedOverlay: UInt32?
-                if let overlayID, let refreshed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
-                   let overlay = refreshed.windows.first(where: { $0.windowID == overlayID }), island.overlayWindowID == overlayID {
-                    excludedWindows.append(overlay)
-                    excludedOverlay = overlayID
+                if ShelfReleasePolicy.dynamicIsland {
+                    let island = NotchIsland.shared
+                    let overlayID = island.overlayWindowID
+                    // Optional overlay exclusion must never prevent recording from starting.
+                    // If it cannot be resolved, hide the island until this capture ends.
+                    var excludedOverlay: UInt32?
+                    if let overlayID, let refreshed = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                       let overlay = refreshed.windows.first(where: { $0.windowID == overlayID }), island.overlayWindowID == overlayID {
+                        excludedWindows.append(overlay)
+                        excludedOverlay = overlayID
+                    }
+                    island.beginDisplayCapture(excludedWindow: excludedOverlay)
                 }
-                island.beginDisplayCapture(excludedWindow: excludedOverlay)
                 filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
             }
             let config = Self.makeStreamConfiguration()
@@ -557,7 +560,7 @@ import CoreVideo
         }
         self.recording = true; self.paused = false; self.transitioning = false; self.startedAt = Date(); self.status = "Recording"
         self.speech?.begin(offset: self.accumulated)
-        if NotchIsland.shared.enabled { NotchIsland.shared.show(expanded: NotchIsland.shared.expanded) }
+        if ShelfReleasePolicy.islandEnabled() { NotchIsland.shared.show(expanded: NotchIsland.shared.expanded) }
     }
     nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) { Task { @MainActor in
         guard self.output === recordingOutput, !self.failing else { return }
@@ -602,10 +605,9 @@ import CoreVideo
                 if !transcriptWarning.isEmpty { let alert = NSAlert(); alert.messageText = "Recording saved"; alert.informativeText = transcriptWarning; alert.runModal() }
                 let captioned = url.deletingPathExtension().appendingPathExtension("captioned.mp4")
                 let files = FileManager.default.fileExists(atPath: captioned.path) ? [url, captioned] : [url]
-                let island = NotchIsland.shared
-                let added = island.enabled && island.flag("recordingToShelf", default: false) && ((NSApp.delegate as? AppDelegate)?.createIslandShelf(files, reuse: true) == true)
+                let added = ShelfReleasePolicy.islandEnabled() && NotchIsland.shared.flag("recordingToShelf", default: false) && ((NSApp.delegate as? AppDelegate)?.createIslandShelf(files, reuse: true) == true)
                 if !added { NSWorkspace.shared.activateFileViewerSelecting(files) }
-                if UserDefaults.standard.bool(forKey: "recorder.offerSilenceEdit") { ShelfSilenceEditor.open(url) }
+                if ShelfReleasePolicy.videoEditor && UserDefaults.standard.bool(forKey: "recorder.offerSilenceEdit") { ShelfSilenceEditor.open(url) }
             } else {
                 for part in saved { try FileManager.default.trashItem(at: part, resultingItemURL: nil) }
                 cleanup(); status = "Ready"
@@ -651,7 +653,7 @@ import CoreVideo
         stream = nil; output = nil; destination = nil; busy = false; recording = false; stopping = false; startedAt = nil
         segments = []; segmentURL = nil; paused = false; pausing = false; transitioning = false; accumulated = 0
         countdownRemaining = 0; countdownCancelled = false
-        NotchIsland.shared.endDisplayCapture()
+        if ShelfReleasePolicy.dynamicIsland { NotchIsland.shared.endDisplayCapture() }
     }
     private func hideCamera() {
         cameraFollow?.cancel(); cameraFollow = nil
@@ -834,17 +836,19 @@ private struct ShelfRecorderOptions: View {
             }
             }
             section("Post-recording tools", compact: true) {
-                HStack(spacing: 8) {
-                    Label("Offer silence removal", systemImage: "waveform")
-                    Spacer(minLength: 8)
-                    Toggle("Offer silence removal", isOn: $offerSilenceEdit).labelsHidden().toggleStyle(ShelfNativeSwitchStyle())
-                    ShelfSettingsInfo(message: "Offer Remove Silent Parts automatically after a recording finishes.")
-                }.frame(minHeight: 28)
-                Divider()
-                postRecordingRow("Edit recording", icon: "film", button: "Edit…") { recorder.openVideoEditor() }
-                Divider()
-                postRecordingRow("Remove silent parts", icon: "waveform.path", button: "Remove…") { recorder.editLastRecording() }
-                Divider()
+                if ShelfReleasePolicy.videoEditor {
+                    HStack(spacing: 8) {
+                        Label("Offer silence removal", systemImage: "waveform")
+                        Spacer(minLength: 8)
+                        Toggle("Offer silence removal", isOn: $offerSilenceEdit).labelsHidden().toggleStyle(ShelfNativeSwitchStyle())
+                        ShelfSettingsInfo(message: "Offer Remove Silent Parts automatically after a recording finishes.")
+                    }.frame(minHeight: 28)
+                    Divider()
+                    postRecordingRow("Edit recording", icon: "film", button: "Edit…") { recorder.openVideoEditor() }
+                    Divider()
+                    postRecordingRow("Remove silent parts", icon: "waveform.path", button: "Remove…") { recorder.editLastRecording() }
+                    Divider()
+                }
                 postRecordingRow("Recover segments", icon: "arrow.clockwise", button: "Recover…") { recorder.recoverSegments() }
             }
             if recorder.status != "Ready" { Text(recorder.status).font(.caption).foregroundStyle(.secondary).lineLimit(2) }

@@ -146,7 +146,7 @@ struct ShelfScreenshotSettings: View {
                     Divider(); toggle("Copy to clipboard", $clipboard)
                 }
             }.disabled(!enabled)
-            
+
             HStack { if !capture.status.isEmpty && capture.status != "Ready" && !capture.status.hasPrefix("Saved:") { Text(capture.status).font(.caption).foregroundStyle(.secondary).lineLimit(2) }; Spacer(); Button("Restore Defaults") { stopShortcut(); enabled = true; folder = ""; destination = "New shelf"; format = "png"; noShadow = false; clipboard = false; shortcutRevision += 1; for mode in ShelfScreenshotMode.allCases { for suffix in [".key", ".flags", ".enabled", ".keyCode"] { UserDefaults.standard.removeObject(forKey: mode.shortcut.prefix + suffix) } } }.buttonStyle(ShelfSmallButton()) }
         }.onDisappear { stopShortcut() }
             .onChange(of: enabled) { value in stopShortcut(); if !value { capture.cancel() } }

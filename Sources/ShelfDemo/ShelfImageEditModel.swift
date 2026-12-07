@@ -142,7 +142,7 @@ enum ShelfImageEditorPreferences {
     static let detectKey = "shelf.imageEditor.autoDetect"
     static let repairKey = "shelf.imageEditor.smartRepair"
     static let fitKey = "shelf.imageEditor.fitText"
-    static func enabled(_ defaults: UserDefaults = .standard) -> Bool { defaults.object(forKey: enabledKey) as? Bool ?? true }
+    static func enabled(_ defaults: UserDefaults = .standard) -> Bool { ShelfReleasePolicy.imageEditor && (defaults.object(forKey: enabledKey) as? Bool ?? true) }
     static func repair(_ defaults: UserDefaults = .standard) -> Bool { defaults.object(forKey: repairKey) as? Bool ?? true }
     static func fit(_ defaults: UserDefaults = .standard) -> Bool { defaults.object(forKey: fitKey) as? Bool ?? false }
 }

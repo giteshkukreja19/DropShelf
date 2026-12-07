@@ -45,6 +45,21 @@ struct ShelfCleanupPanel: View {
     @State private var message = ""
     @State private var finished = false
     @State private var bundleID: String?
+    @State private var relatedFilesAllowed = false
+    private static func registeredPaths(_ id: String) -> Set<String> {
+        Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).map { ShelfCleanupPolicy.path($0.resolvingSymlinksInPath()) })
+    }
+    private static func validApp(_ app: URL, blocked: [URL]) -> String? {
+        guard ShelfCleanupPolicy.safe(app, protected: blocked),
+              let bundle = Bundle(url: app), let id = bundle.bundleIdentifier,
+              ShelfCleanupPolicy.bundleID(id), id != Bundle.main.bundleIdentifier,
+              !id.lowercased().hasPrefix("com.apple."), !id.lowercased().hasPrefix("com.boski.dropshelf"),
+              let executable = bundle.executableURL?.resolvingSymlinksInPath(),
+              ShelfCleanupPolicy.contains(ShelfCleanupPolicy.path(app), ShelfCleanupPolicy.path(executable)),
+              ShelfCleanupPolicy.identity(executable)?.kind == FileAttributeType.typeRegular.rawValue,
+              FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        return id
+    }
     @State private var protected: [URL] = []
     @State private var scanToken = UUID()
     @State private var appIcon: NSImage?
@@ -130,11 +145,14 @@ struct ShelfCleanupPanel: View {
                 Text(showAllocated ? "Allocated blocks · may include shared storage" : "Logical file size · not guaranteed freed space")
                     .font(.caption2).foregroundStyle(.secondary)
                 if cleanApp {
-                    Text("Select All includes eligible related files. Review app data before confirming. Shared and uncertain files remain locked.")
+                    Text(relatedFilesAllowed ? "Select All includes eligible related files. Review app data before confirming. Shared and uncertain files remain locked." : "Only the selected app can be removed. Related files may belong to another installation.")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
+                        if candidates.isEmpty {
+                            Text("No eligible files").font(.headline).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 20)
+                        }
                         ForEach(candidates) { row in
                             HStack(spacing: 7) {
                                 Toggle(isOn: Binding(get: { selected.contains(row.id) }, set: { value in
@@ -198,26 +216,24 @@ struct ShelfCleanupPanel: View {
         var possible: [(URL, String, Bool)] = roots.map { ($0, "Selected shelf file", $0.pathExtension.lowercased() == "app") }
         var family: (library: URL, id: String, names: [String])?
         if cleanApp {
-            guard roots.count == 1, let app = roots.first,
-                  ShelfCleanupPolicy.safe(app, protected: blocked),
-                  app.pathExtension.lowercased() == "app",
-                  let bundle = Bundle(url: app), let id = bundle.bundleIdentifier, ShelfCleanupPolicy.bundleID(id),
-                  id != Bundle.main.bundleIdentifier, !id.lowercased().hasPrefix("com.apple."),
-                  !app.deletingLastPathComponent().pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
-                  let registered = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id), registered.resolvingSymlinksInPath().standardizedFileURL.path == app.path,
-                  Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).map { $0.resolvingSymlinksInPath().standardizedFileURL.path }) == Set([app.path]) else {
-                scanning = false; message = "Only a registered, non-system application can be cleaned. Copies, nested apps and DropShelf itself are excluded."; return
+            guard roots.count == 1, let app = roots.first, let id = Self.validApp(app, blocked: blocked) else {
+                scanning = false; message = "This is not an eligible application bundle. System apps, DropShelf and invalid bundles are protected."; return
             }
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let scope = ShelfCleanupPolicy.appScope(app: app, registered: Self.registeredPaths(id), home: home)
+            guard scope != .rejected, let bundle = Bundle(url: app) else {
+                scanning = false; message = "Move the app to Applications before scanning. Mounted installers and unregistered copies outside Applications are excluded."; return
+            }
+            relatedFilesAllowed = scope == .relatedFiles
             bundleID = id
             appIcon = NSWorkspace.shared.icon(forFile: app.path)
-            let home = FileManager.default.homeDirectoryForCurrentUser
             let library = home.appendingPathComponent("Library", isDirectory: true).resolvingSymlinksInPath()
             let names = [app.deletingPathExtension().lastPathComponent, bundle.object(forInfoDictionaryKey: "CFBundleName") as? String, bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String].compactMap { $0 }
             family = (library, id, names)
             possible = [(app, "Application bundle", true)] + ShelfCleanupPolicy.relatedPaths(library: library, id: id, names: names).map { ($0.0, $0.1, false) }
         }
         let plan = possible, familyQuery = family
-        let isCleaner = cleanApp
+        let isCleaner = cleanApp, allowRelated = relatedFilesAllowed
         let worker = Task.detached(priority: .utility) { () -> ([ShelfCleanupPolicy.Candidate], String) in
             var all = plan.map { ($0.0, $0.1, $0.2, false) }
             var unreadable = 0
@@ -226,6 +242,7 @@ struct ShelfCleanupPanel: View {
                 let system = URL(fileURLWithPath: "/Library", isDirectory: true)
                 all += ShelfCleanupPolicy.recentDocumentPaths(library: query.library, id: query.id).map { ($0.0, $0.1, false, true) }
                 all += ShelfCleanupPolicy.familyPaths(library: query.library, id: query.id, names: query.names).map { ($0.0, $0.1, false, false) }
+                all += ShelfCleanupPolicy.androidStudioPaths(library: query.library, id: query.id).map { ($0.0, $0.1, false, true) }
                 all += ShelfCleanupPolicy.nestedPaths(library: query.library, id: query.id, names: query.names).map { ($0.0, $0.1, false, false) }
                 all += ShelfCleanupPolicy.diagnosticPaths(library: query.library, names: query.names).map { ($0.0, $0.1, false, false) }
                 all += ShelfCleanupPolicy.diagnosticPaths(library: system, names: query.names).map { ($0.0, "System diagnostic — manual review", false, true) }
@@ -268,8 +285,9 @@ struct ShelfCleanupPanel: View {
                 if Task.isCancelled { break }
                 let manualProduct = familyQuery.map { ShelfCleanupPolicy.manualProductPath(url, library: $0.library, id: $0.id) } ?? false
                 let manual = isCleaner && (manuallyEligible.contains(ShelfCleanupPolicy.path(url)) || manualProduct || reason == "Application recent documents — review")
-                let review = !manual && (originalReview || !ShelfCleanupPolicy.removableReason(reason, application: application, cleanApp: isCleaner))
-                let displayReason = manual ? "Manual review · " + (manualProduct ? "Known product path" : reason == "Application recent documents — review" ? "Application recent documents" : "Signed embedded extension") : reason
+                let ambiguous = isCleaner && !allowRelated && !application
+                let review = ambiguous || (!manual && (originalReview || !ShelfCleanupPolicy.removableReason(reason, application: application, cleanApp: isCleaner)))
+                let displayReason = ambiguous ? "Installation ownership not confirmed — protected" : manual ? "Manual review · " + (manualProduct ? "Known product path" : reason == "Application recent documents — review" ? "Application recent documents" : "Signed embedded extension") : reason
                 let restrictions = review ? blocked.filter { $0.path != "/Library" } : blocked
                 guard ShelfCleanupPolicy.safe(url, protected: restrictions), let identity = ShelfCleanupPolicy.identity(url), seenIdentity.insert("\(identity.device):\(identity.inode)").inserted else { continue }
                 eligible.append((url, displayReason, application, review))
@@ -294,6 +312,7 @@ struct ShelfCleanupPanel: View {
             var warnings: [String] = []
             if unreadable > 0 { warnings.append("\(unreadable) scan roots inaccessible; check Full Disk Access.") }
             if partial > 0 { warnings.append("\(partial) incomplete sizes (≥ known bytes).") }
+            if isCleaner && !allowRelated { warnings.insert("App can be removed; related data is locked because registration is missing or ambiguous. Eject installer copies and rescan.", at: 0) }
             if isCleaner { warnings.append("Bounded search; shared or restricted files may remain. Check Full Disk Access for incomplete sizes.") }
             return (result, warnings.joined(separator: " "))
         }
@@ -314,7 +333,9 @@ struct ShelfCleanupPanel: View {
         if let id = bundleID {
             guard let app = inputs.first, Bundle(url: app)?.bundleIdentifier == id,
                   let original = candidates.first(where: { $0.application }), ShelfCleanupPolicy.identity(app) == original.identity,
-                  Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).map { $0.resolvingSymlinksInPath().standardizedFileURL.path }) == Set([ShelfCleanupPolicy.path(app)]) else {
+                  Self.validApp(app, blocked: blocked) == id,
+                  ShelfCleanupPolicy.appScope(app: app, registered: Self.registeredPaths(id), home: FileManager.default.homeDirectoryForCurrentUser) != .rejected,
+                  (rows.allSatisfy { $0.application } || (relatedFilesAllowed && ShelfCleanupPolicy.appScope(app: app, registered: Self.registeredPaths(id), home: FileManager.default.homeDirectoryForCurrentUser) == .relatedFiles)) else {
                 confirmation = false; message = "Application identity or installation changed. Cancel and scan again."; return
             }
             if NSWorkspace.shared.runningApplications.contains(where: { running in
@@ -347,7 +368,8 @@ struct ShelfCleanupPanel: View {
                 return (moved, completed, identities, errors)
             }.value
             manager.recordReviewedTrash(shelfID: shelfID, moved: result.moved, completed: result.completed, identities: result.identities)
-            moving = false; confirmation = false; finished = true
+            moving = false; confirmation = false; finished = !result.completed.isEmpty
+            if result.completed.isEmpty { selected = Set(rows.map(\.id)) }
             message = "\(result.completed.count) items moved to the Bin." + (result.moved.isEmpty ? "" : " Use Undo from the shelf menu where available, or Put Back in Finder.") + (result.errors.isEmpty ? "" : "\n\n" + result.errors.joined(separator: "\n"))
         }
     }

@@ -196,14 +196,18 @@ struct SettingsView: View {
     @AppStorage("shelf.expiryDays") private var expiryDays: Int = ShelfExpiry.tenDays.rawValue
     @AppStorage("shelf.autoParkTopRight") private var autoParkTopRight: Bool = false
     @AppStorage("shelf.autoParkPosition") private var autoParkPosition = "Top right"
+    @AppStorage("shelf.recallParkedOnDrag") private var recallParkedOnDrag = true
     @AppStorage("shelf.closeOnOutsideClick") private var closeOnOutsideClick: Bool = false
     @AppStorage("SUEnableAutomaticChecks") private var autoCheckUpdates: Bool = true
     @AppStorage("clipboard.showOnCopy") private var clipboardShowOnCopy = false
     @AppStorage("keyboardCleaning.enabled") private var keyboardCleaningEnabled = true
     @AppStorage("keyboardCleaning.seconds") private var keyboardCleaningSeconds = 120
     @AppStorage("clipboard.autoCollect") private var clipboardAutoCollect = false
-    @State private var guide: Bool = false
-    @State private var whatsNew: Bool = false
+    private enum GuidePresentation: String, Identifiable {
+        case quickGuide, whatsNew
+        var id: String { rawValue }
+    }
+    @State private var guide: GuidePresentation?
 
     /// Source of truth is whether our LaunchAgent plist exists in
     /// `~/Library/LaunchAgents/`. Mirrored into local state so the toggle
@@ -663,6 +667,12 @@ struct SettingsView: View {
         .ignoresSafeArea(.container, edges: .top)
         .font(.system(size: 13))
         .tint(ShelfSettingsPalette.accent)
+        // Present from the stable settings root, not an adaptive content group.
+        .sheet(item: $guide) { presentation in
+            ShelfQuickGuideView(whatsNew: presentation == .whatsNew)
+                .frame(width: 580, height: 440)
+                .fixedSize(horizontal: true, vertical: true)
+        }
         .onChange(of: notchIslandEnabled) { enabled in
             if !enabled { islandCategory = ""; if section == "Dynamic Island" { section = "Instant Actions" } }
         }
@@ -1281,6 +1291,11 @@ struct SettingsView: View {
 
             }
             Divider()
+            HStack {
+                ShelfSettingsInfo(message: "While dragging another file, bring the most recently parked compact shelf near the pointer. Return it to its original position when the drag ends. Pinned, docked and expanded shelves stay in place.")
+                settingsToggle("Bring parked shelf near cursor while dragging", isOn: $recallParkedOnDrag)
+            }.disabled(!autoParkTopRight)
+            Divider()
             HStack { ShelfSettingsInfo(message: L("settings.collapse.description")); settingsToggle(L("Collapse expanded shelf when clicking outside"), isOn: $closeOnOutsideClick) }
         }
         settingsGroup("Everyday interaction") {
@@ -1453,9 +1468,9 @@ struct SettingsView: View {
         settingsGroup("About DropShelf") {
             HStack { Text("Version " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development")); Spacer(); Button("Check for Updates") { (NSApp.delegate as? AppDelegate)?.checkForUpdatesFromSettings() } }
             Divider()
-            HStack { Label("Quick Guide", systemImage: "book"); Spacer(); Button("Open…") { whatsNew = false; guide = true } }
-            HStack { Label("What's New", systemImage: "sparkles"); Spacer(); Button("View…") { whatsNew = true; guide = true } }
-        }.sheet(isPresented: $guide) { ShelfQuickGuideView(whatsNew: whatsNew) }
+            HStack { Label("Quick Guide", systemImage: "book"); Spacer(); Button("Open…") { guide = .quickGuide } }
+            HStack { Label("What's New", systemImage: "sparkles"); Spacer(); Button("View…") { guide = .whatsNew } }
+        }
         } right: {
         settingsGroup("System access") {
             Button { showingPermissions = true } label: {

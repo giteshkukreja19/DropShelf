@@ -9,7 +9,7 @@ struct ShelfQuickGuideView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     private let sections: [(String, String)] = [
-        ("Welcome to DropShelf", "Collect files in floating shelves. Drag items out to other apps, or right-click to discover actions. Use All features for the full guide."),
+        ("Welcome to DropShelf", "Collect files in floating shelves and drag them to other apps. Open All features for the searchable guide, or About & Updates → What’s New for the release highlights."),
         ("Shelf Activation", "Drag a file, shake the pointer during a drag, or use the New Shelf shortcut. Configure activation timing, modifier keys and placement in Shelf Activation."),
         ("Shelf Interaction", "Expand or collapse shelves, dock them at the screen edge, pin important shelves, and customize sorting, sizes, accent colours and visual effects."),
         ("Clipboard Shelf", "Open the unified Clipboard Shelf from the menu or shortcut. OCR text is saved automatically; optional Copy to Shelf collects supported clipboard changes."),
@@ -21,6 +21,10 @@ struct ShelfQuickGuideView: View {
         ("Sharing & Favourites", "Use AirDrop, Messages, Mail, Gmail, WhatsApp and configured cloud folders. Keep frequently used items and locations in favourites."),
         ("Keyboard Cleaning", "Open Instant Actions → Keyboard Cleaning Mode or press the assigned shortcut. Select automatic or manual unlock, then lock. Use the mouse to unlock."),
         ("General & Preferences", "Customize action placement, shortcuts, shelf storage, retention, language, startup, menu bar and Dock visibility. Review updates in About & Updates."),
+        ("Command Bar & History", "Open Command Bar from the menu bar to find tools, search Clipboard History and undo supported file actions. Create Permanent Shelves to keep important items beyond automatic expiry."),
+        ("File Cleanup", "Drop an application into a shelf and choose Clean Application. Review related files and move selected items to the Bin. Find Duplicate Files compares content and lets you review results without automatic deletion."),
+        ("Cloud Services", "Connect Google Drive, OneDrive or iCloud Drive in Cloud Sharing. Select files and choose a configured provider. Review access and upload progress; sharing options depend on the provider."),
+        ("Screenshots", "Use Capture Studio or the Command Bar to capture an area, window or screen. Configure the save destination and format. Pin Screenshot keeps one image floating above other windows."),
         ("Permissions", "Allow Accessibility, Screen Recording, microphone and speech permissions only when required. Some features require newer macOS or external document tools.")
     ]
     private let details: [(String, String)] = [
@@ -64,20 +68,42 @@ struct ShelfQuickGuideView: View {
         ("Keyboard Cleaning Mode", "Enable Keyboard Cleaning in Settings → Instant Actions to show its controls and auto/manual unlock. Menu visibility and shortcut editing are in General. Mouse unlock and a safety timeout remain available."),
         ("Keyboard shortcuts", "Settings → General → Keyboard shortcuts → Edit. Customize or disable shortcuts for new shelf, clipboard, capture, recording and cleaning. Conflicting DropShelf shortcuts are rejected."),
         ("Storage, retention, startup and language", "In General, choose shelf data location, expiry, app language and launch at login. Set menu bar icon style and Dock/menu visibility."),
+        ("Command Bar", "Open Command Bar from the menu bar or assigned shortcut. Search for actions such as Clipboard History, New Shelf, Find Duplicate Files or Settings."),
+        ("Clipboard History", "Search and reuse supported copied text, images and files. Open Clipboard Shelf to collect items; review clipboard collection and retention preferences in General."),
+        ("Permanent Shelves / Undo Last File Action", "Create a named permanent shelf from Command Bar; it is excluded from automatic expiry. Undo Last File Action is available when a supported reversible operation is recorded."),
+        ("Duplicate File Finder", "Open Find Duplicate Files in Command Bar. Select files or folders to compare. Review matching contents before taking action; scanning does not delete files automatically."),
+        ("Target Size Compression", "Choose a JPEG in Command Bar and enter a target in KB. The tool searches for an encoding quality that fits the limit without changing dimensions. It saves a new copy or reports when the target cannot be met."),
+        ("Multi-Step Automation", "Choose JPEG images in Command Bar. Combine resize, target compression and optional ZIP output. Preferences are saved for next time; originals are preserved."),
+        ("Clean Application / Move to Bin", "Select an application in a shelf, then choose Clean Application from its menu or Spark. Review detected files, protected items and manual-review candidates. Only confirmed eligible items are moved to the Bin; shared or uncertain data is protected."),
+        ("Archive extraction and conversion", "Select a supported archive and use Extract Archive or Convert Archive. Format support depends on the input and available tools."),
+        ("Additional document and data tools", "Supported actions include PDF page export, Office format conversion, and conversions involving CSV, TSV, JSON, XML and YAML. Available formats depend on the input and conversion tools."),
+        ("Google Drive / OneDrive / iCloud Drive", "Configure providers in Cloud Sharing. Google Drive requires OAuth configuration; OneDrive uses Microsoft sign-in; iCloud uses a selected folder. Review link or invitation options where supported. Authentication tokens are stored in Keychain."),
+        ("Screenshot capture and pinning", "Capture Studio includes screenshot settings for format, destination and shortcuts. Capture an area, window or full screen; use Pin Screenshot in Command Bar to float one screenshot or image."),
+        ("Spark", "In Instant Actions, customize General, PDF and Image groups with up to four shortcuts each. Enabled actions depend on the selected files."),
         ("About & Updates", "Check for updates, configure automatic checking, reopen Quick Guide and read What's New for this version.")
     ].filter { ShelfReleasePolicy.videoEditor || $0.0 != "Video trimming / Remove Silent Parts" }
+    private var releaseVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5.0"
+    }
     private let changes: [(String, String)] = [
-        ("Capture Studio", "Improved recording controls, camera preview and permission handling."),
-        ("Spark", "Customizable quick actions for general files, PDFs and images, with up to four shortcuts."),
-        ("Custom Actions", "Save reusable file, image and PDF processing configurations."),
-        ("OCR & Translation", "Improved clipboard integration and language preparation."),
-        ("Smart Email", "Experimental Gmail attachment assistance with manual fallback."),
-        ("Settings", "Refined native appearance and more compact controls."),
-        ("Stability", "Improved shelf interactions, file tools and error handling.")
+        ("Productivity & Performance Update", "A major public update since v2.2.0, focused on reliable shelves, practical file tools, cloud sharing and resource efficiency."),
+        ("Productivity", "Command Bar, searchable Clipboard History, Permanent Shelves, Duplicate File Finder, supported undo operations and Keyboard Cleaning improvements."),
+        ("Shelf experience", "Improved compact and expanded layouts, selection, previews, docking, sorting, animations and customizable action placement."),
+        ("Cloud Sharing", "Google Drive, OneDrive and iCloud Drive integration, compact upload setup and progress, cancellation and provider-specific sharing controls. OAuth credentials are managed locally."),
+        ("Spark — Instant Actions", "Redesigned toolbar and settings with up to four shortcuts in each General, PDF and Image group. Quick access to supported sharing and file tools."),
+        ("Application Cleaner", "Review application-related files before moving eligible selections to the Bin. Shared and uncertain data is protected."),
+        ("Image tools & automation", "Improved resizing, compression, conversion, stitching and background removal. JPEG target-size compression and multi-step resize/compress/ZIP workflows preserve originals."),
+        ("PDF, documents & archives", "Expanded PDF page operations, Office document and data conversion, archive extraction and conversion. Some formats require external tools."),
+        ("Screenshots", "Capture a screen, window or selected area; save to configured destinations and pin one image above other windows."),
+        ("Capture Studio", "Improved recording controls, adaptive camera overlay, audio options, countdown, captions, transcripts and recording stability. Recording requires supported macOS versions and permissions."),
+        ("OCR & Translation", "Improved clipboard integration and language preparation. A separate media worker handles supported OCR and image conversion tasks."),
+        ("Performance", "On-demand previews and feature initialization, idle cache recovery, reduced file scanning and hybrid resource management. The media worker exits after its job."),
+        ("Design & compatibility", "Responsive settings, consistent native controls, original DropShelf icon, dark installer and universal Intel/Apple Silicon binaries. Some tools require newer macOS versions."),
+        ("Public release scope", "Video Editor, Photo/Smart Image Editor and Dynamic Island are temporarily paused. Android sharing is planned for a future release.")
     ]
     private func finish() { if let onFinish { onFinish() } else { dismiss() } }
     private var tour: some View {
-        let icons = ["hand.wave", "square.stack", "rectangle.on.rectangle", "clipboard", "photo", "doc.on.doc", "doc.text.viewfinder", "video", "gearshape.2", "star", "keyboard", "externaldrive", "lock.shield"]
+        let icons = ["hand.wave", "square.stack", "rectangle.on.rectangle", "clipboard", "photo", "doc.on.doc", "doc.text.viewfinder", "video", "gearshape.2", "star", "keyboard", "externaldrive", "command", "trash", "icloud", "camera", "lock.shield"]
         return VStack(spacing: 16) {
             HStack { Text("DropShelf Quick Guide").font(.headline); Spacer(); Button("All features") { showReference = true }; Button("Skip") { finish() }.keyboardShortcut(.cancelAction) }
             ScrollView {
@@ -86,8 +112,7 @@ struct ShelfQuickGuideView: View {
                     Text(sections[page].0).font(.largeTitle.bold()).multilineTextAlignment(.center)
                     Text(sections[page].1).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 }.padding(18).frame(maxWidth: .infinity).id(page)
-                    .transition(reduceMotion ? .identity : .opacity)
-            }.id(page).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             HStack(spacing: 5) { ForEach(sections.indices, id: \.self) { i in Capsule().fill(i == page ? Color.accentColor : Color.secondary.opacity(0.25)).frame(width: i == page ? 18 : 7, height: 7) } }
             Text("\(page + 1) of \(sections.count)").font(.caption).foregroundStyle(.secondary)
             Divider()
@@ -106,9 +131,9 @@ struct ShelfQuickGuideView: View {
     }
     private var reference: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack { Text(whatsNew ? "What's New in " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.14") : "DropShelf Quick Guide").font(.title2.bold()); Spacer(); Button("Done") { finish() }.keyboardShortcut(.cancelAction) }
+            HStack { Text(whatsNew ? "What's New in " + releaseVersion : "DropShelf Quick Guide").font(.title2.bold()); Spacer(); Button("Done") { finish() }.keyboardShortcut(.cancelAction) }
             if !whatsNew { Button("Back to tour") { showReference = false }; TextField("Search features", text: $search).textFieldStyle(.roundedBorder) }
-            else { Text("Changes since 2.2.10").foregroundStyle(.secondary) }
+            else { Text("Productivity & Performance Update · Changes since v2.2.0").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     ForEach(Array((whatsNew ? changes : sections + details).indices), id: \.self) { i in

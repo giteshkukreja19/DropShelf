@@ -3,6 +3,10 @@ import Foundation
 // H.264 output dimensions must be positive and even. Keep the selected
 // aspect ratio, avoid upscaling, and bound oversized Retina inputs.
 enum ShelfRecordingStartupPolicy {
+    static func isScreenPermissionDenied(domain: String, code: Int) -> Bool {
+        domain == "com.apple.ScreenCaptureKit.SCStreamErrorDomain" && code == -3801
+    }
+
     static func dimensions(width: Double, height: Double, requestedHeight: Int) -> (width: Int, height: Int)? {
         guard width.isFinite, height.isFinite, width >= 2, height >= 2 else { return nil }
         let heightScale = requestedHeight > 0 ? Double(requestedHeight) / height : 1

@@ -128,6 +128,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var parkedShelfIDs: Set<UUID> = []
     private var parkJobs: [UUID: Task<Void, Never>] = [:]
     private var parkTokens: [UUID: UUID] = [:]
+    private var pendingParkIDs: Set<UUID> = []
+    private var parkMoveTokens: [UUID: UUID] = [:]
+    private var parkedOrder: [UUID] = []
+    private var recalledShelf: ShelfParkRecallPolicy.Session?
+    private var recallReturnTask: Task<Void, Never>?
+    private var recallReturnToken: UUID?
 
     // Install the global mouse-down monitor only while the feature is enabled.
     // The preferences observer reconciles its lifetime when the setting changes.
@@ -391,6 +397,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .removeDuplicates()
             .sink { [weak self] dropping in
                 self?.applyStatusIcon(dropping: dropping)
+                if !dropping {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, NSEvent.pressedMouseButtons == 0 else { return }
+                        self.resumePendingParks()
+                        if self.recalledShelf != nil, self.recallReturnTask == nil { self.scheduleRecallReturn() }
+                    }
+                }
             }
         let menu = NSMenu()
         menu.delegate = self
@@ -399,7 +412,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         shakeDetector.shouldSuppress = { [weak self] in self?.manager.isDragging == true }
         shakeDetector.shouldSuppressAutomatic = { [weak self] in
-            self?.panels.values.contains(where: { $0.isVisible }) ?? false
+            guard let self else { return false }
+            return self.recalledShelf == nil && self.recallCandidate() == nil && self.panels.values.contains(where: { $0.isVisible })
         }
         shakeDetector.onFileDrag = { dragging in
             MainActor.assumeIsolated {
@@ -407,6 +421,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         shakeDetector.onShake = { [weak self] in self?.handleShake() }
+        shakeDetector.onGestureEnded = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.scheduleRecallReturn()
+                self?.resumePendingParks()
+            }
+        }
         shakeDetector.start()
 
         QuickLookController.shared.urlsProvider = { [weak self] in
@@ -446,7 +466,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         installOutsideClickWatcher()
         dragLifecycleCancellable = manager.$isDragging.removeDuplicates().dropFirst().sink { [weak self] dragging in
-            if !dragging { self?.scheduleResourceRecovery() }
+            if !dragging {
+                self?.scheduleResourceRecovery()
+                DispatchQueue.main.async { [weak self] in self?.resumePendingParks(); self?.scheduleRecallReturn() }
+            }
         }
 
         duplicateToastCancellable = manager.duplicateRejected
@@ -536,7 +559,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         reconcileMissingFileSweepTimer()
     }
 
-    @objc private func toolLifecycleChanged() { scheduleResourceRecovery() }
+    @objc private func toolLifecycleChanged() {
+        scheduleResourceRecovery()
+        resumePendingParks()
+        if recalledShelf != nil, NSEvent.pressedMouseButtons == 0, recallReturnTask == nil { scheduleRecallReturn() }
+    }
 
     private func runShelfExpiryPrune() {
         let days = UserDefaults.standard.integer(forKey: "shelf.expiryDays")
@@ -877,6 +904,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func discardShelfPanel(_ id: UUID) {
+        cancelPark(id); forgetRecall(id)
+        parkedShelfIDs.remove(id)
+        parkedOrder.removeAll { $0 == id }
         manager.suspendPreviewDemand(in: id)
         guard let panel = panels.removeValue(forKey: id) else { return }
         panel.orderOut(nil)
@@ -1100,6 +1130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else { id = manager.createShelf() }
         _ = manager.addFile(url: url, to: id)
         openPanel(for: id, nearCursor: false)
+        // Captures may populate the model before its panel is visible. Arm
+        // placement after opening, including an existing screenshot shelf.
+        if UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
+           !expandedShelfIDs.contains(id), recalledShelf?.id != id {
+            schedulePark(id)
+        }
     }
 
     @objc private func captureScreenTextAction() { captureScreenText() }
@@ -1172,6 +1208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleShake() {
         guard !manager.isDragging, !DragInitiatorView.hasActiveDrag, (!ShelfReleasePolicy.dynamicIsland || !NotchIsland.shared.claimsDropLocation(NSEvent.mouseLocation)), !ShelfStandaloneNotchDrop.shared.claims(NSEvent.mouseLocation) else { return }
+        // Recall the last eligible parked shelf once per external drag.
+        if recallParkedShelf() { return }
         // Ignore further shakes while a shake-created shelf is still pending.
         // Otherwise rapid shakes pile up panels and only the latest one's
         // release watcher survives, leaving earlier empties on screen.
@@ -1314,7 +1352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if nearCursor {
-            cancelPark(shelfID)
+            cancelPark(shelfID); forgetRecall(shelfID)
+            parkedShelfIDs.remove(shelfID)
+            parkedOrder.removeAll { $0 == shelfID }
             positionPanelNearCursor(panel, size: size)
         } else if panel.frame.size == .zero || !panel.isVisible {
             positionPanelBelowStatusItem(panel, size: size)
@@ -1322,6 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        resumePendingParks()
     }
 
     private func hideIdleDockedPanel(for shelfID: UUID) {
@@ -1342,7 +1383,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func hidePanel(for shelfID: UUID) {
-        cancelPark(shelfID)
+        cancelPark(shelfID); forgetRecall(shelfID)
+        parkedShelfIDs.remove(shelfID)
+        parkedOrder.removeAll { $0 == shelfID }
         panels[shelfID]?.orderOut(nil)
         manager.suspendPreviewDemand(in: shelfID)
         reconcileMissingFileSweepTimer()
@@ -1421,6 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setPanelExpanded(_ shelfID: UUID, expanded: Bool, completion: (() -> Void)? = nil) {
         if let completion {
+            forgetRecall(shelfID)
             shelfModeResizeCompletions[shelfID] = completion
             // Explicit user interaction takes priority over an automatic park
             // that has not begun. An in-flight park is still allowed to finish.
@@ -1473,7 +1517,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setPanelDocked(_ shelfID: UUID, docked: Bool) {
         guard !ShelfToolRouter.activeShelves.contains(shelfID), let panel = panels[shelfID] else { return }
 
-        cancelPark(shelfID)
+        cancelPark(shelfID); forgetRecall(shelfID)
+        parkedShelfIDs.remove(shelfID)
+        parkedOrder.removeAll { $0 == shelfID }
         if docked {
             let frame = panel.frame
             let visible = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? frame
@@ -1532,6 +1578,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let live = Set(shelves.map(\.id))
         for id in Array(parkJobs.keys) where !live.contains(id) { cancelPark(id) }
         parkedShelfIDs.formIntersection(live)
+        pendingParkIDs.formIntersection(live)
+        parkedOrder.removeAll { !live.contains($0) }
         lastItemCounts = lastItemCounts.filter { live.contains($0.key) }
         let enabled = UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight")
         for shelf in shelves {
@@ -1539,21 +1587,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let prev = previous ?? 0
             let now = shelf.items.count
             lastItemCounts[shelf.id] = now
-            if now == 0 { cancelPark(shelf.id) }
+            if now == 0 {
+                cancelPark(shelf.id)
+                forgetRecall(shelf.id)
+                parkedShelfIDs.remove(shelf.id)
+                parkedOrder.removeAll { $0 == shelf.id }
+            }
             if enabled, previous != nil, prev == 0, now > 0, !parkedShelfIDs.contains(shelf.id) {
-                parkedShelfIDs.insert(shelf.id)
                 schedulePark(shelf.id)
             }
         }
     }
 
     private func cancelPark(_ id: UUID) {
+        pendingParkIDs.remove(id)
+        parkMoveTokens.removeValue(forKey: id)
         parkJobs.removeValue(forKey: id)?.cancel()
         parkTokens.removeValue(forKey: id)
     }
 
-    private func schedulePark(_ id: UUID, delay: UInt64 = 180_000_000) {
+    private func schedulePark(_ id: UUID, delay: UInt64 = 180_000_000, retryInterrupted: Bool = true) {
         cancelPark(id)
+        pendingParkIDs.insert(id)
         let token = UUID()
         parkTokens[id] = token
         parkJobs[id] = Task { @MainActor [weak self] in
@@ -1566,36 +1621,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             do {
                 try await Task.sleep(nanoseconds: delay)
-                // Let the drag finish before moving its destination.
-                for _ in 0..<40 {
-                    if !self.manager.isDragging && !DragInitiatorView.hasActiveDrag && NSEvent.pressedMouseButtons == 0,
-                       let panel = self.panels[id], self.animatedPanelMoves[ObjectIdentifier(panel)] == nil { break }
-                    try await Task.sleep(nanoseconds: 50_000_000)
+                // Bounded retries only during a pending placement. A drag
+                // end or a completed shelf morph can re-arm a deferred move.
+                for attempt in 0..<40 {
+                    guard !Task.isCancelled, self.parkTokens[id] == token else { return }
+                    guard UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
+                          self.manager.shelf(id: id) != nil, !self.manager.items(of: id).isEmpty,
+                          !self.dockedShelfIDs.contains(id), self.recalledShelf?.id != id else {
+                        self.pendingParkIDs.remove(id); return
+                    }
+                    if let panel = self.panels[id], panel.isVisible,
+                       self.canMoveParkedPanel(id, panel: panel), NSEvent.pressedMouseButtons == 0,
+                       !self.manager.isAnyShelfDropTarget {
+                        guard let screen = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+                        let position = ShelfScreenPosition(rawValue: UserDefaults.standard.string(forKey: "shelf.autoParkPosition") ?? "") ?? .topRight
+                        let occupied = self.panels.compactMap { entry -> NSRect? in
+                            guard entry.key != id, entry.value.isVisible, entry.value.frame.intersects(screen) else { return nil }
+                            return entry.value.frame
+                        }
+                        let target = position.origin(for: panel.frame.size, in: screen, avoiding: occupied)
+                        let frame = NSRect(origin: target, size: panel.frame.size)
+                        self.parkMoveTokens[id] = token
+                        self.animatePlacement(panel: panel, to: frame) { [weak self, weak panel] in
+                            guard let self, let panel, self.parkMoveTokens[id] == token else { return }
+                            self.parkMoveTokens.removeValue(forKey: id)
+                            guard self.panels[id] === panel, panel.isVisible,
+                                  UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight") else {
+                                self.pendingParkIDs.remove(id); return
+                            }
+                            guard ShelfParkRecallPolicy.framesMatch(panel.frame, frame) else {
+                                // One retry for an interrupted native glide, not an endless loop.
+                                if retryInterrupted, NSEvent.pressedMouseButtons == 0,
+                                   self.canMoveParkedPanel(id, panel: panel) {
+                                    self.schedulePark(id, delay: 100_000_000, retryInterrupted: false)
+                                }
+                                return
+                            }
+                            self.parkedShelfIDs.insert(id)
+                            self.parkedOrder.removeAll { $0 == id }
+                            self.parkedOrder.append(id)
+                            self.pendingParkIDs.remove(id)
+                        }
+                        return
+                    }
+                    if attempt < 39 { try await Task.sleep(nanoseconds: 50_000_000) }
                 }
-                guard !Task.isCancelled, !self.manager.isDragging,
-                      !DragInitiatorView.hasActiveDrag, NSEvent.pressedMouseButtons == 0,
-                      UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
-                      let panel = self.panels[id], panel.isVisible, !panel.inLiveResize,
-                      self.animatedPanelMoves[ObjectIdentifier(panel)] == nil,
-                      !self.dockedShelfIDs.contains(id), !ShelfToolRouter.activeShelves.contains(id),
-                      !self.manager.items(of: id).isEmpty else { return }
-                let screen = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? panel.frame
-                let position = ShelfScreenPosition(rawValue: UserDefaults.standard.string(forKey: "shelf.autoParkPosition") ?? "") ?? .topRight
-                let occupied = self.panels.compactMap { entry -> NSRect? in
-                    guard entry.key != id, entry.value.isVisible, entry.value.frame.intersects(screen) else { return nil }
-                    return entry.value.frame
-                }
-                let start = panel.frame.origin
-                let target = position.origin(for: panel.frame.size, in: screen, avoiding: occupied)
-                let distance = hypot(target.x - start.x, target.y - start.y)
-                guard distance > 1 else { return }
-                // Keep auto-park on the same AppKit animation path as resizing.
-                // No independent 60 Hz task mutates the window frame during a glide.
-                let frame = NSRect(origin: target, size: panel.frame.size)
-                let duration = min(0.55, max(0.26, Double(distance) / 1800 + 0.16))
-                self.animate(panel: panel, to: frame, duration: duration)
             } catch { /* Cancelled by a new resize, user action or shutdown. */ }
         }
+    }
+
+    // MARK: - Recall a parked shelf for the next external drag
+
+    private func canMoveParkedPanel(_ id: UUID, panel: NSPanel) -> Bool {
+        panel.isVisible && panel.attachedSheet == nil && !panel.inLiveResize &&
+        !manager.isDragging && !DragInitiatorView.hasActiveDrag &&
+        animatedPanelMoves[ObjectIdentifier(panel)] == nil &&
+        shelfModeResizeCompletions[id] == nil && !ShelfToolRouter.activeShelves.contains(id)
+    }
+
+    private func resumePendingParks(excluding excluded: UUID? = nil) {
+        guard UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight") else {
+            for id in Array(pendingParkIDs) { cancelPark(id) }
+            return
+        }
+        for id in Array(pendingParkIDs) where id != excluded && parkJobs[id] == nil {
+            guard let panel = panels[id], panel.isVisible,
+                  animatedPanelMoves[ObjectIdentifier(panel)] == nil else { continue }
+            schedulePark(id)
+        }
+    }
+
+    private func recallCandidate() -> UUID? {
+        guard UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
+              UserDefaults.standard.object(forKey: "shelf.recallParkedOnDrag") as? Bool ?? true,
+              recalledShelf == nil, !manager.isAnyShelfDropTarget else { return nil }
+        return ShelfParkRecallPolicy.candidate(order: parkedOrder, eligible: Set(parkedOrder.filter { id in
+            guard let panel = panels[id], canMoveParkedPanel(id, panel: panel),
+                  !expandedShelfIDs.contains(id), !dockedShelfIDs.contains(id),
+                  manager.shelf(id: id)?.pinned != true, !manager.items(of: id).isEmpty,
+                  parkJobs[id] == nil else { return false }
+            return true
+        }))
+    }
+
+    private func recallParkedShelf() -> Bool {
+        if recalledShelf != nil { return true }
+        guard let id = recallCandidate(), let panel = panels[id] else { return false }
+        let cursor = NSEvent.mouseLocation
+        // Never move a drop target out from under the pointer.
+        if panels.values.contains(where: { $0.isVisible && $0.frame.insetBy(dx: -24, dy: -24).contains(cursor) }) { return true }
+        let home = panel.frame
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main,
+              ShelfExpandedGeometry.fit(home.size, within: screen.visibleFrame.size, margin: 12) == home.size else { return true }
+        guard let target = nearCursorFrame(size: home.size),
+              !ShelfParkRecallPolicy.framesMatch(home, target) else { return true }
+        // Store the destination before the animation. A quick mouse-up must
+        // not mistake a mid-flight frame for a manual window move.
+        recalledShelf = .init(id: id, home: home, recalled: target)
+        panel.orderFrontRegardless()
+        animatePlacement(panel: panel, to: target)
+        return true
+    }
+
+    private func scheduleRecallReturn() {
+        guard let session = recalledShelf, recallReturnTask == nil,
+              NSEvent.pressedMouseButtons == 0 else { return }
+        let token = UUID()
+        recallReturnToken = token
+        recallReturnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.recallReturnToken == token { self.recallReturnTask = nil; self.recallReturnToken = nil }
+            }
+            do {
+                // Allow native drop callbacks to finish before moving the window.
+                try await Task.sleep(nanoseconds: 180_000_000)
+                for attempt in 0..<40 {
+                    guard !Task.isCancelled, self.recallReturnToken == token,
+                          self.recalledShelf == session else { return }
+                    guard let panel = self.panels[session.id], panel.isVisible,
+                          !self.dockedShelfIDs.contains(session.id), !self.expandedShelfIDs.contains(session.id) else {
+                        self.forgetRecall(session.id)
+                        return
+                    }
+                    if ShelfParkRecallPolicy.canReturn(
+                        moving: self.animatedPanelMoves[ObjectIdentifier(panel)] != nil,
+                        mouseDown: NSEvent.pressedMouseButtons != 0,
+                        dropTarget: self.manager.isAnyShelfDropTarget),
+                       self.canMoveParkedPanel(session.id, panel: panel) {
+                        guard ShelfParkRecallPolicy.unchanged(session, current: panel.frame) else {
+                            self.forgetRecall(session.id)
+                            return
+                        }
+                        let screens = NSScreen.screens.map(\.visibleFrame)
+                        let home = ShelfParkRecallPolicy.returnOrigin(session, screens: screens)
+                        self.recalledShelf = nil
+                        self.animatePlacement(panel: panel, to: NSRect(origin: home, size: panel.frame.size))
+                        return
+                    }
+                    if attempt < 39 { try await Task.sleep(nanoseconds: 50_000_000) }
+                }
+            } catch { /* A newer gesture or an explicit move superseded this return. */ }
+        }
+    }
+
+    private func forgetRecall(_ id: UUID) {
+        guard recalledShelf?.id == id else { return }
+        recallReturnTask?.cancel(); recallReturnTask = nil; recallReturnToken = nil
+        recalledShelf = nil
+        parkedShelfIDs.remove(id)
+        parkedOrder.removeAll { $0 == id }
+    }
+
+    func didManuallyMoveShelf(_ window: NSWindow) {
+        guard let id = panels.first(where: { $0.value === window })?.key else { return }
+        cancelPark(id); forgetRecall(id)
+        parkedShelfIDs.remove(id)
+        parkedOrder.removeAll { $0 == id }
     }
 
     // MARK: - Close on outside click
@@ -1638,12 +1820,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func animate(panel: NSPanel, to frame: NSRect, duration: TimeInterval = ActionPanelResizePolicy.morphDuration) {
+    private func animatePlacement(panel: NSPanel, to frame: NSRect, completion: (() -> Void)? = nil) {
+        let distance = hypot(frame.minX - panel.frame.minX, frame.minY - panel.frame.minY)
+        animate(panel: panel, to: frame, duration: ShelfParkRecallPolicy.moveDuration(distance: distance), placementCompletion: completion)
+    }
+
+    private func animate(panel: NSPanel, to frame: NSRect, duration: TimeInterval = ActionPanelResizePolicy.morphDuration, placementCompletion: (() -> Void)? = nil) {
         guard panel.frame != frame else {
             if let shelfID = panels.first(where: { $0.value === panel })?.key,
                animatedPanelMoves[ObjectIdentifier(panel)] == nil {
                 finishShelfModeResize(shelfID)
             }
+            placementCompletion?()
             return
         }
         let key = ObjectIdentifier(panel), token = UUID()
@@ -1651,6 +1839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ShelfFrameAnimator.animate(panel, to: frame, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, duration: duration) { [weak self] in
             guard let self, self.animatedPanelMoves[key] == token else { return }
             self.animatedPanelMoves.removeValue(forKey: key)
+            placementCompletion?()
             guard let shelfID = self.panels.first(where: { $0.value === panel })?.key else { return }
             if self.deferredShelfResizeIDs.remove(shelfID) != nil {
                 // Keep the mode completion pending until the final size, not
@@ -1659,6 +1848,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 self.finishShelfModeResize(shelfID)
             }
+            // A failed placement stays pending until another lifecycle event;
+            // do not create an endless retry/animation chain on this callback.
+            self.resumePendingParks(excluding: placementCompletion == nil ? nil : shelfID)
+            if self.recalledShelf?.id == shelfID, NSEvent.pressedMouseButtons == 0 { self.scheduleRecallReturn() }
         }
     }
 
@@ -1719,9 +1912,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Positioning
 
     private func positionPanelNearCursor(_ panel: NSPanel, size: NSSize) {
+        guard let frame = nearCursorFrame(size: size) else { return }
+        panel.setFrame(frame, display: true)
+    }
+
+    private func nearCursorFrame(size: NSSize) -> NSRect? {
         let cursor = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(cursor) } ?? NSScreen.main
-        guard let frame = screen?.visibleFrame else { return }
+        guard let frame = screen?.visibleFrame else { return nil }
         let size = ShelfExpandedGeometry.fit(size, within: frame.size, margin: 12)
 
         let edgeMargin: CGFloat = 12
@@ -1762,10 +1960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         originY = max(frame.minY + edgeMargin,
                       min(originY, frame.maxY - size.height - edgeMargin))
 
-        panel.setFrame(
-            NSRect(origin: NSPoint(x: originX, y: originY), size: size),
-            display: true
-        )
+        return NSRect(origin: NSPoint(x: originX, y: originY), size: size)
     }
 
     private func positionPanelBelowStatusItem(_ panel: NSPanel, size: NSSize) {
@@ -1906,6 +2101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeyboardCleaningController.shared.stop()
         folderMonitor.stop()
         shakeDetector.stop()
+        recallReturnTask?.cancel(); recallReturnTask = nil; recalledShelf = nil
         toastHideTimer?.invalidate(); toastHideTimer = nil
         setKeepAwake(false)
         if let observer = windowMoveObserver { NotificationCenter.default.removeObserver(observer); windowMoveObserver = nil }

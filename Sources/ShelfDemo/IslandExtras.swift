@@ -149,63 +149,80 @@ import ImageIO
 }
 
 @MainActor struct IslandPermissionsView: View {
-    @ObservedObject private var calendar = IslandCalendar.shared
-    @ObservedObject private var island = NotchIsland.shared
     @State private var revision = UUID()
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack { Text("System access").fontWeight(.semibold); Spacer(); Button("Check Permissions") { refresh() } }
             VStack(spacing: 9) {
-                row("Accessibility", "hand.raised.fill", AXIsProcessTrusted() ? "Granted" : "Needs access", "Open Settings") { IslandPermissions.open("Privacy_Accessibility") }
+                Self.row("Accessibility", "hand.raised.fill", AXIsProcessTrusted() ? "Granted" : "Needs access", "Open Settings") { IslandPermissions.open("Privacy_Accessibility") }
                 Divider()
-                row("Screen recording", "record.circle", CGPreflightScreenCaptureAccess() ? "Granted" : "Needs access", "Open Settings") { IslandPermissions.open("Privacy_ScreenCapture") }
+                Self.row("Screen recording", "record.circle", CGPreflightScreenCaptureAccess() ? "Granted" : "Needs access", "Open Settings") { IslandPermissions.open("Privacy_ScreenCapture") }
                 Divider()
-                row("Camera", "camera.fill", IslandPermissions.captureStatus(.video), IslandPermissions.actionTitle(IslandPermissions.captureStatus(.video))) { requestCapture(.video, "Privacy_Camera") }
+                Self.row("Camera", "camera.fill", IslandPermissions.captureStatus(.video), IslandPermissions.actionTitle(IslandPermissions.captureStatus(.video))) { requestCapture(.video, "Privacy_Camera") }
                 Divider()
-                row("Microphone", "mic.fill", IslandPermissions.captureStatus(.audio), IslandPermissions.actionTitle(IslandPermissions.captureStatus(.audio))) { requestCapture(.audio, "Privacy_Microphone") }
+                Self.row("Microphone", "mic.fill", IslandPermissions.captureStatus(.audio), IslandPermissions.actionTitle(IslandPermissions.captureStatus(.audio))) { requestCapture(.audio, "Privacy_Microphone") }
                 Divider()
-                row("Speech recognition", "waveform", IslandPermissions.speechStatus, IslandPermissions.actionTitle(IslandPermissions.speechStatus)) {
+                Self.row("Speech recognition", "waveform", IslandPermissions.speechStatus, IslandPermissions.actionTitle(IslandPermissions.speechStatus)) {
                     if SFSpeechRecognizer.authorizationStatus() == .notDetermined { SFSpeechRecognizer.requestAuthorization { _ in Task { @MainActor in refresh() } } }
                     else { IslandPermissions.open("Privacy_SpeechRecognition") }
                 }
-                Divider()
-                row("Bluetooth (CoreBluetooth)", "antenna.radiowaves.left.and.right", IslandPermissions.bluetoothStatus, "Open Settings") { IslandPermissions.open("Privacy_Bluetooth") }
-                Divider()
-                row("Calendar", "calendar", calendar.status, IslandPermissions.actionTitle(calendar.status)) {
-                    if EKEventStore.authorizationStatus(for: .event) == .notDetermined { calendar.request() }
-                    else { IslandPermissions.open("Privacy_Calendars") }
+                if ShelfReleasePolicy.dynamicIsland {
+                    IslandPermissionDetails(refresh: refresh)
                 }
                 Divider()
-                row("Focus status", "moon.fill", IslandFocusAccess.status, IslandPermissions.actionTitle(IslandFocusAccess.status)) {
-                    if INFocusStatusCenter.default.authorizationStatus == .notDetermined { IslandFocusAccess.request { refresh() } }
-                    else { IslandPermissions.open("Privacy_Focus") }
-                }
-                Divider()
-                row("System media adapter", "play.circle", island.mediaStatus.isEmpty ? "Not running" : island.mediaStatus, "Retry") { island.retryMedia() }
-                Divider()
-                row("Automation", "gearshape.2", "Per application — check macOS settings", "Open Settings") { IslandPermissions.open("Privacy_Automation") }
+                Self.row("Automation", "gearshape.2", "Per application — check macOS settings", "Open Settings") { IslandPermissions.open("Privacy_Automation") }
             }.padding(12).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10)).id(revision)
-            Text("No Full Disk Access is required by these controls. Media adapter status is not a macOS permission grant. Access is requested only when you choose to request it.").font(.caption).foregroundStyle(.secondary)
+            Text(ShelfReleasePolicy.dynamicIsland ? "No Full Disk Access is required by these controls. Media adapter status is not a macOS permission grant. Access is requested only when you choose to request it." : "No Full Disk Access is required by these controls. Access is requested only when you choose to request it.").font(.caption).foregroundStyle(.secondary)
         }.onAppear { refresh() }.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
-    private func refresh() { IslandFocusAccess.invalidateStatus(); calendar.refreshStatus(); revision = UUID() }
+    private func refresh() {
+        if ShelfReleasePolicy.dynamicIsland {
+            IslandFocusAccess.invalidateStatus()
+            IslandCalendar.shared.refreshStatus()
+        }
+        revision = UUID()
+    }
     private func requestCapture(_ type: AVMediaType, _ pane: String) {
         if AVCaptureDevice.authorizationStatus(for: type) == .notDetermined {
             AVCaptureDevice.requestAccess(for: type) { _ in Task { @MainActor in refresh() } }
         } else { IslandPermissions.open(pane) }
     }
-    private func row(_ title: String, _ icon: String, _ status: String, _ button: String, _ action: @escaping () -> Void) -> some View {
+    fileprivate static func row(_ title: String, _ icon: String, _ status: String, _ button: String, _ action: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon).foregroundStyle(.secondary).frame(width: 22)
-            VStack(alignment: .leading, spacing: 3) { Text(title); Text(status).font(.caption).foregroundStyle(status == "Granted" ? Color.green : Color.secondary).fixedSize(horizontal: false, vertical: true) }
+            VStack(alignment: .leading, spacing: 3) { Text(title); Text(status).font(.caption).foregroundStyle(status == "Granted" ? Color.accentColor : Color.secondary).fixedSize(horizontal: false, vertical: true) }
             Spacer(minLength: 6)
             if status == "Granted" {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.green).accessibilityLabel("Granted")
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor).accessibilityLabel("Granted")
             } else if status == "Restricted" || status == "Unavailable" {
                 Text("Restricted by system").font(.caption).foregroundStyle(.secondary)
             } else {
                 Button(button, action: action).controlSize(.small)
             }
+        }
+    }
+}
+
+@MainActor private struct IslandPermissionDetails: View {
+    @ObservedObject private var calendar = IslandCalendar.shared
+    @ObservedObject private var island = NotchIsland.shared
+    let refresh: () -> Void
+    var body: some View {
+        Group {
+                Divider()
+                IslandPermissionsView.row("Bluetooth (CoreBluetooth)", "antenna.radiowaves.left.and.right", IslandPermissions.bluetoothStatus, "Open Settings") { IslandPermissions.open("Privacy_Bluetooth") }
+                Divider()
+                IslandPermissionsView.row("Calendar", "calendar", calendar.status, IslandPermissions.actionTitle(calendar.status)) {
+                    if EKEventStore.authorizationStatus(for: .event) == .notDetermined { calendar.request() }
+                    else { IslandPermissions.open("Privacy_Calendars") }
+                }
+                Divider()
+                IslandPermissionsView.row("Focus status", "moon.fill", IslandFocusAccess.status, IslandPermissions.actionTitle(IslandFocusAccess.status)) {
+                    if INFocusStatusCenter.default.authorizationStatus == .notDetermined { IslandFocusAccess.request { refresh() } }
+                    else { IslandPermissions.open("Privacy_Focus") }
+                }
+                Divider()
+                IslandPermissionsView.row("System media adapter", "play.circle", island.mediaStatus.isEmpty ? "Not running" : island.mediaStatus, "Retry") { island.retryMedia() }
         }
     }
 }

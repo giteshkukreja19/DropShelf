@@ -218,6 +218,25 @@ import CoreVideo
         }
         return result == .alertSecondButtonReturn ? .without : .cancel
     }
+    private func screenPermissionFailure() -> NSError {
+        NSError(domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain", code: -3801,
+                userInfo: [NSLocalizedDescriptionKey: "Screen recording access is unavailable."])
+    }
+    private func showScreenPermissionAlert(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Screen recording access required"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Open System Settings")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    private var screenPermissionMessage: String {
+        "macOS did not authorize this capture. In Privacy & Security → Screen & System Audio Recording, allow the DropShelf build you are running, then quit and reopen it if requested. If testing, avoid running two DropShelf copies at once. Retry the capture after granting access. Existing recording files are preserved.\n\nRunning app: \(Bundle.main.bundleURL.path)"
+    }
     private func cameraRequested() -> Bool {
         let prefs = UserDefaults.standard
         return prefs.bool(forKey: "recorder.camera") && !skipCameraForTake
@@ -228,6 +247,11 @@ import CoreVideo
         busy = true
         skipCameraForTake = false
         defer { busy = false }
+        // Ask before allocating camera or capture resources; never bypass TCC.
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            showScreenPermissionAlert(screenPermissionMessage)
+            return
+        }
         if cameraRequested() {
             if await AVCaptureDevice.requestAccess(for: .video) {
                 do {
@@ -271,6 +295,7 @@ import CoreVideo
         finishAction = "save"
         status = "Preparing…"
         do {
+            guard CGPreflightScreenCaptureAccess() else { throw screenPermissionFailure() }
             let defaults = UserDefaults.standard
             var camera = cameraRequested()
             var mic = defaults.bool(forKey: "recorder.microphone")
@@ -298,13 +323,6 @@ import CoreVideo
                     NSApp.activate(ignoringOtherApps: true)
                     if alert.runModal() != .alertFirstButtonReturn { returnToReady("Recording cancelled"); return }
                 }
-            }
-            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-                returnToReady("Screen recording permission required")
-                let alert = NSAlert(); alert.messageText = "Screen recording access required"; alert.informativeText = "Enable DropShelf in Screen & System Audio Recording, then reopen the app if macOS requests it."
-                alert.addButton(withTitle: "Open System Settings"); alert.addButton(withTitle: "Cancel")
-                if alert.runModal() == .alertFirstButtonReturn, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) }
-                return
             }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mode = defaults.string(forKey: "recorder.mode") ?? "Full screen"
@@ -376,7 +394,15 @@ import CoreVideo
             controls?.orderFrontRegardless()
             let filter: SCContentFilter
             if let selectedWindow {
-                filter = SCContentFilter(desktopIndependentWindow: selectedWindow)
+                // The original list predates the selection and countdown. Refresh the
+                // confirmed window, without substituting another window or app.
+                let fresh = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let owner = selectedWindow.owningApplication?.processID,
+                      let current = fresh.windows.first(where: {
+                          $0.windowID == selectedWindow.windowID && $0.isOnScreen &&
+                          $0.owningApplication?.processID == owner
+                      }) else { throw failure("The selected window is no longer available. Select it again and retry.") }
+                filter = SCContentFilter(desktopIndependentWindow: current)
             } else {
                 guard let controls, controls.windowNumber > 0 else {
                     throw failure("Recording controls unavailable. Please retry.")
@@ -452,6 +478,8 @@ import CoreVideo
             }
             status = "Waiting for capture…"
             NSLog("DropShelf recording startup: %@ %dx%d @ %d fps (source %.0fx%.0f, requested height %d), microphone=%@ systemAudio=%@", mode, config.width, config.height, effectiveFPS, pixelWidth, pixelHeight, height, mic ? "on" : "off", config.capturesAudio ? "on" : "off")
+            // Permissions may change while choosing a window or counting down.
+            guard CGPreflightScreenCaptureAccess() else { throw screenPermissionFailure() }
             try await stream.startCapture()
             guard self.stream === stream, !failing else { return }
             // Wait up to five seconds for a complete, valid frame. This is not
@@ -622,9 +650,13 @@ import CoreVideo
     private func reportFailure(_ error: Error) {
         let detail = error as NSError
         NSLog("DropShelf recording failure: %@ (%ld), %@", detail.domain, detail.code, String(describing: detail.userInfo))
-        fail("\(detail.localizedDescription) [\(detail.domain) \(detail.code)]")
+        if ShelfRecordingStartupPolicy.isScreenPermissionDenied(domain: detail.domain, code: detail.code) {
+            fail(screenPermissionMessage, screenPermissionDenied: true)
+        } else {
+            fail("\(detail.localizedDescription) [\(detail.domain) \(detail.code)]")
+        }
     }
-    private func fail(_ message: String) {
+    private func fail(_ message: String, screenPermissionDenied: Bool = false) {
         guard !failing, !finishing else { return }
         failing = true
         startupWatchdog?.cancel(); startupWatchdog = nil
@@ -639,7 +671,11 @@ import CoreVideo
             if let active { try? await active.stopCapture() }
             cleanup(); status = message
             openLauncher()
-            let alert = NSAlert(); alert.messageText = "Recording could not start or continue"; alert.informativeText = message; alert.runModal()
+            if screenPermissionDenied {
+                showScreenPermissionAlert(message)
+            } else {
+                let alert = NSAlert(); alert.messageText = "Recording could not start or continue"; alert.informativeText = message; alert.runModal()
+            }
         }
     }
     private func cleanup() {

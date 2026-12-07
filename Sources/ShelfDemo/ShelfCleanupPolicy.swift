@@ -30,6 +30,19 @@ enum ShelfCleanupPolicy {
     static func isApplicationSelection(_ urls: [URL], itemCount: Int) -> Bool {
         itemCount == 1 && urls.count == 1 && urls[0].isFileURL && urls[0].pathExtension.lowercased() == "app"
     }
+    // Launch Services can omit a newly copied app or list an older mounted copy.
+    // In either case allow only the explicitly selected, installed bundle.
+    enum AppScope: Equatable { case rejected, bundleOnly, relatedFiles }
+    static func appScope(app: URL, registered: Set<String>, home: URL) -> AppScope {
+        let p = path(app)
+        guard app.isFileURL, app.pathExtension.lowercased() == "app",
+              !contains("/volumes", p.lowercased()),
+              !app.deletingLastPathComponent().pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }) else { return .rejected }
+        if registered == Set([p]) { return .relatedFiles }
+        let parent = path(app.deletingLastPathComponent())
+        let roots = ["/Applications", path(home.appendingPathComponent("Applications"))]
+        return roots.contains(parent) ? .bundleOnly : .rejected
+    }
     static func selectableIDs(_ candidates: [Candidate]) -> Set<String> {
         Set(candidates.filter { !$0.reviewOnly }.map(\.id))
     }
@@ -283,7 +296,30 @@ enum ShelfCleanupPolicy {
     }
     // Manual opt-in only for narrowly recognized product paths. Prefix matches,
     // arbitrary deep names, shared groups and system locations remain locked.
+    static func androidStudioProductPath(_ url: URL, library: URL, id: String) -> Bool {
+        guard id.lowercased() == "com.google.android.studio" else { return false }
+        let roots = ["Application Support", "Caches", "Logs"].map { library.appendingPathComponent($0).appendingPathComponent("Google") }
+        return roots.contains { path(url.deletingLastPathComponent()).lowercased() == path($0).lowercased() } &&
+            url.lastPathComponent.range(of: #"^AndroidStudio[0-9]{4}\.[0-9]+(?:\.[0-9]+)*$"#, options: .regularExpression) != nil
+    }
+    static func androidStudioPaths(library: URL, id: String, limit: Int = 2000) -> [(URL, String)] {
+        guard id.lowercased() == "com.google.android.studio", limit > 0 else { return [] }
+        var remaining = limit, found: [(URL, String)] = []
+        for folder in ["Application Support", "Caches", "Logs"] {
+            let root = library.appendingPathComponent(folder).appendingPathComponent("Google")
+            guard path(root.resolvingSymlinksInPath()) == path(root),
+                  let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) else { continue }
+            for case let url as URL in entries {
+                guard remaining > 0, !Task.isCancelled else { return found }; remaining -= 1
+                if androidStudioProductPath(url, library: library, id: id), identity(url)?.kind == FileAttributeType.typeDirectory.rawValue, safe(url, protected: []) {
+                    found.append((url, "Known Android Studio version — verify ownership"))
+                }
+            }
+        }
+        return found
+    }
     static func manualProductPath(_ url: URL, library: URL, id: String) -> Bool {
+        if androidStudioProductPath(url, library: library, id: id) { return true }
         let root = path(library).lowercased() + "/"
         let value = path(url).lowercased()
         guard value.hasPrefix(root) else { return false }

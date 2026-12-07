@@ -225,4 +225,30 @@ final class ShelfCleanupPolicyTests: XCTestCase {
         XCTAssertFalse(ShelfCleanupPolicy.isApplicationSelection([root.appendingPathComponent("file.pdf")], itemCount: 1))
         XCTAssertFalse(ShelfCleanupPolicy.isApplicationSelection([URL(string: "https://example.com/Example.app")!], itemCount: 1))
     }
+    func testNewAppAndDuplicateRegistrationPermitBundleOnly() {
+        let home = URL(fileURLWithPath: "/Users/example")
+        let app = URL(fileURLWithPath: "/Applications/Android Studio.app")
+        XCTAssertEqual(ShelfCleanupPolicy.appScope(app: app, registered: [], home: home), .bundleOnly)
+        XCTAssertEqual(ShelfCleanupPolicy.appScope(app: app, registered: [app.path, "/Volumes/Installer/Android Studio.app"], home: home), .bundleOnly)
+        XCTAssertEqual(ShelfCleanupPolicy.appScope(app: app, registered: [app.path], home: home), .relatedFiles)
+        for value in ["/Volumes/Installer/Android Studio.app", "/Users/example/Downloads/Android Studio.app", "/Applications/Other.app/Contents/Android Studio.app"] {
+            XCTAssertEqual(ShelfCleanupPolicy.appScope(app: URL(fileURLWithPath: value), registered: [], home: home), .rejected)
+        }
+        let mounted = URL(fileURLWithPath: "/Volumes/Installer/Android Studio.app")
+        XCTAssertEqual(ShelfCleanupPolicy.appScope(app: mounted, registered: [mounted.path], home: home), .rejected)
+    }
+    func testAndroidStudioVersionedPathsExcludeSDKAndOtherProducts() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let good = ["Logs/Google/AndroidStudio2026.2.3", "Caches/Google/AndroidStudio2025.1", "Application Support/Google/AndroidStudio2026.2"]
+        let other = ["Logs/Google/AndroidStudioPreview2026.2", "Logs/Google/AndroidStudio2026.2-backup", "Application Support/Google/Chrome", "Android/sdk", "Group Containers/AndroidStudio2026.2"]
+        for path in good + other { try fm.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true) }
+        let id = "com.google.android.studio"
+        XCTAssertEqual(Set(ShelfCleanupPolicy.androidStudioPaths(library: root, id: id).map { $0.0.resolvingSymlinksInPath().standardizedFileURL.path }), Set(good.map { root.appendingPathComponent($0).resolvingSymlinksInPath().standardizedFileURL.path }))
+        XCTAssertTrue(good.allSatisfy { ShelfCleanupPolicy.manualProductPath(root.appendingPathComponent($0), library: root, id: id) })
+        XCTAssertTrue(other.allSatisfy { !ShelfCleanupPolicy.manualProductPath(root.appendingPathComponent($0), library: root, id: id) })
+        XCTAssertTrue(ShelfCleanupPolicy.androidStudioPaths(library: root, id: id + ".beta").isEmpty)
+        XCTAssertTrue(ShelfCleanupPolicy.androidStudioPaths(library: root, id: id, limit: 0).isEmpty)
+    }
 }

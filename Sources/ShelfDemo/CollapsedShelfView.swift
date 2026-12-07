@@ -531,6 +531,7 @@ final class ShelfWindowDragView: NSView {
             }
             return
         }
+        if let window { (NSApp.delegate as? AppDelegate)?.didManuallyMoveShelf(window) }
         if event.modifierFlags.contains(.option), let window,
            (NSApp.delegate as? AppDelegate)?.mergeDraggedShelf(window: window, point: NSEvent.mouseLocation) == true { return }
         if let onMoved { onMoved(); return }

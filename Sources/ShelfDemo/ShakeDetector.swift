@@ -10,6 +10,7 @@ import QuartzCore
 /// Security → Accessibility.
 final class ShakeDetector {
     var onShake: (() -> Void)?
+    var onGestureEnded: (() -> Void)?
     var onFileDrag: ((Bool) -> Bool)?
     var shouldSuppress: (() -> Bool)?
     var shouldSuppressAutomatic: (() -> Bool)?
@@ -71,6 +72,7 @@ final class ShakeDetector {
     }
 
     private func resetGesture() {
+        let hadGesture = baseline != nil || dragSummoned
         _ = onFileDrag?(false)
         gesture += 1
         baseline = nil
@@ -84,6 +86,7 @@ final class ShakeDetector {
         dragStarted = nil
         samples.removeAll()
         dragSummoned = false
+        if hadGesture { onGestureEnded?() }
     }
 
     private func handle(_ event: NSEvent) {

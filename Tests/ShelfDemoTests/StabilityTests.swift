@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import ShelfDemo
 
 final class StabilityTests: XCTestCase {
@@ -10,6 +11,28 @@ final class StabilityTests: XCTestCase {
         XCTAssertEqual(refreshed.textContent, original.textContent)
         XCTAssertEqual(refreshed.translation, original.translation)
         XCTAssertEqual(refreshed.createdAt, date)
+    }
+    @MainActor func testFileSizeIsSnapshotAndPreservedAcrossPreviewAndRetention() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(repeating: 0, count: 12).write(to: url)
+        let item = ShelfItem(type: .file, fileURL: url, cachedFileBytes: 12)
+        try Data(repeating: 0, count: 48).write(to: url)
+        XCTAssertEqual(item.byteSize, 12)
+        let refreshed = item.replacingFileBytes(48)
+        let image = NSImage(size: NSSize(width: 10, height: 10))
+        let preview = refreshed.replacingThumbnail(image, isIcon: false).refreshingRetention()
+        XCTAssertEqual(preview.byteSize, 48)
+        XCTAssertEqual(preview.id, item.id)
+        XCTAssertEqual(preview.fileURL, url)
+        XCTAssertFalse(preview.thumbnailIsIcon)
+        XCTAssertTrue(preview.thumbnail === image)
+        XCTAssertNil(ShelfItem(type: .file, fileURL: url).byteSize)
+    }
+    func testFolderAndTextSizesDoNotNeedFilesystemAccess() {
+        XCTAssertEqual(ShelfItem(type: .file, isDirectory: true, cachedFolderBytes: 50, cachedFileBytes: 12).byteSize, 50)
+        let text = "Hello नमस्ते"
+        XCTAssertEqual(ShelfItem(type: .text, textContent: text).byteSize, Int64(text.utf8.count))
     }
     func testTranslationChunkBoundAndLosslessInput() {
         let text = String(repeating: "Hello world. नमस्ते। 日本語。 ", count: 400)
@@ -36,5 +59,40 @@ final class StabilityTests: XCTestCase {
         XCTAssertThrowsError(try ShelfWritableStorage.commit(Data("second".utf8), to: output))
         XCTAssertEqual(try Data(contentsOf: output), Data("first".utf8))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["output.txt"])
+    }
+}
+
+
+final class ActionPanelSizingTests: XCTestCase {
+    func testCompactPanelShrinksWhenOptionsDisappear() {
+        let short = ActionPanelSizing.height(header: 44, body: 90, footer: 32, available: 800)
+        let long = ActionPanelSizing.height(header: 44, body: 290, footer: 32, available: 800)
+        XCTAssertEqual(short, 235)
+        XCTAssertEqual(long, 435)
+    }
+    func testLongContentCappedAndInvalidMeasurementsIgnored() {
+        XCTAssertEqual(ActionPanelSizing.height(header: 44, body: 1800, footer: 32, available: 650), 650)
+        XCTAssertNil(ActionPanelSizing.height(header: 0, body: 90, footer: 32, available: 650))
+        XCTAssertNil(ActionPanelSizing.height(header: 44, body: .infinity, footer: 32, available: 650))
+        XCTAssertEqual(ActionPanelSizing.height(header: 44, body: 90, footer: 32, spacing: 8, available: 650), 223)
+    }
+}
+
+final class ShelfActionMorphGeometryTests: XCTestCase {
+    func testExpandsAndShrinksAtSameTopAnchor() {
+        let screen = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let shelf = CGRect(x: 400, y: 500, width: 200, height: 200)
+        let action = ShelfActionMorphGeometry.frame(anchoredTo: shelf, width: 460, height: 340, in: screen)
+        XCTAssertEqual(action.midX, shelf.midX)
+        XCTAssertEqual(action.maxY, shelf.maxY)
+        let restored = ShelfActionMorphGeometry.frame(anchoredTo: action, width: 200, height: 200, in: screen)
+        XCTAssertEqual(restored, shelf)
+    }
+    func testClampsToOffsetMonitorAndFitsLongContent() {
+        let screen = CGRect(x: -900, y: 80, width: 900, height: 650)
+        let shelf = CGRect(x: -180, y: 110, width: 170, height: 160)
+        let action = ShelfActionMorphGeometry.frame(anchoredTo: shelf, width: 460, height: 1000, in: screen)
+        XCTAssertTrue(screen.insetBy(dx: 8, dy: 8).contains(action))
+        XCTAssertEqual(action.height, 634)
     }
 }

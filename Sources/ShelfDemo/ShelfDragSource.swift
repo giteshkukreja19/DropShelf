@@ -75,6 +75,7 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
     private static let promiseQueue: OperationQueue = {
         let q = OperationQueue()
         q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = ShelfCorePolicy.filePromiseConcurrency
         return q
     }()
 
@@ -92,10 +93,10 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         // Claim hits when we can drag or when we offer a context menu.
-        let hasDrag = !(provider?() ?? []).isEmpty
-        let hasMenu = menuBuilder != nil
         guard bounds.contains(convert(point, from: superview)) else { return nil }
-        return (hasDrag || hasMenu) ? self : nil
+        // A selectable tile must receive clicks even when it has no file URL.
+        if onClick != nil || onDoubleClick != nil || menuBuilder != nil { return self }
+        return !(provider?() ?? []).isEmpty ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -163,11 +164,11 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
             // so that non-Finder destinations — browsers, web upload zones, and
             // most native apps — can read the source URL straight off the
             // pasteboard. Without this, only Finder honors the drag.
-            let typeID = (try? url.resourceValues(forKeys: [.contentTypeKey])
-                .contentType?.identifier) ?? UTType.data.identifier
+            let values = try? url.resourceValues(forKeys: [.contentTypeKey, .isDirectoryKey])
+            let typeID = values?.contentType?.identifier ?? UTType.data.identifier
             let promise = FileURLPromiseProvider(fileType: typeID, delegate: self)
             promise.userInfo = url
-            let writer: NSPasteboardWriting = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            let writer: NSPasteboardWriting = values?.isDirectory == true
                 ? (url as NSURL) : promise
             let item = NSDraggingItem(pasteboardWriter: writer)
             let off = CGFloat(index) * 4
@@ -178,8 +179,8 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
                 height: snapshotRect.height
             )
             let dragImage: NSImage
-            if let preview = ShelfImagePreview.load(url: url, maxPixel: 192) {
-                dragImage = NSImage(cgImage: preview, size: .zero)
+            if let preview = ShelfManager.cachedDragThumbnail(for: url) {
+                dragImage = preview
             } else {
                 dragImage = NSWorkspace.shared.icon(forFile: url.path)
             }
@@ -200,43 +201,6 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
         let session = beginDraggingSession(with: draggingItems, event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = .stack
-    }
-
-    /// Renders the underlying SwiftUI tile (everything beneath this transparent
-    /// overlay) into a bitmap so the drag preview matches the visible UI
-    /// instead of a generic file icon.
-    private func snapshotTile(rectInSelf: NSRect) -> NSImage? {
-        guard let window = window,
-              let rootLayer = window.contentView?.layer
-        else { return nil }
-        guard rectInSelf.width > 0, rectInSelf.height > 0 else { return nil }
-
-        let scale = window.backingScaleFactor
-        let pixelW = Int(ceil(rectInSelf.width * scale))
-        let pixelH = Int(ceil(rectInSelf.height * scale))
-        guard pixelW > 0, pixelH > 0 else { return nil }
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelW,
-            height: pixelH,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-
-        ctx.scaleBy(x: scale, y: scale)
-
-        // Translate so the snapshot rect's origin (in window coords) becomes (0,0).
-        let rectInWindow = convert(rectInSelf, to: nil)
-        ctx.translateBy(x: -rectInWindow.minX, y: -rectInWindow.minY)
-
-        rootLayer.render(in: ctx)
-
-        guard let cgImage = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: cgImage, size: rectInSelf.size)
     }
 
     // MARK: - NSDraggingSource
@@ -307,7 +271,9 @@ final class DragInitiatorView: NSView, NSDraggingSource, NSFilePromiseProviderDe
     }
 
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-        Self.promiseQueue
+        let queue = Self.promiseQueue
+        queue.maxConcurrentOperationCount = ShelfCorePolicy.filePromiseConcurrency
+        return queue
     }
 }
 

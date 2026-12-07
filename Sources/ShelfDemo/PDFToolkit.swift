@@ -25,32 +25,42 @@ enum PDFToolkit {
         guard !result.isEmpty, Set(result).count == result.count else { throw error("Choose distinct pages.") }
         return result
     }
-    static func subset(_ doc: PDFDocument, indices: [Int]) throws -> Data {
+    static func subset(_ doc: PDFDocument, indices: [Int], cancelled: () -> Bool = { false }) throws -> Data {
         let out = PDFDocument()
         for index in indices {
-            guard let page = doc.page(at: index)?.copy() as? PDFPage else { throw error("Cannot copy page.") }
-            out.insert(page, at: out.pageCount)
+            if cancelled() { throw CancellationError() }
+            try autoreleasepool {
+                guard let page = doc.page(at: index)?.copy() as? PDFPage else { throw error("Cannot copy page.") }
+                out.insert(page, at: out.pageCount)
+            }
         }
+        if cancelled() { throw CancellationError() }
         guard let data = out.dataRepresentation(), out.pageCount > 0 else { throw error("No output pages.") }; return data
     }
     static func compress(_ doc: PDFDocument, dpi: CGFloat, quality: CGFloat, cancelled: () -> Bool) throws -> Data {
-        let out = PDFDocument()
-        for index in 0..<doc.pageCount {
+        guard !doc.isLocked, !doc.isEncrypted, doc.pageCount > 0 else { throw error("Encrypted or empty PDFs are not compressed.") }
+        if cancelled() { throw CancellationError() }
+        var options: [PDFDocumentWriteOption: Any] = [:]
+        // PDFKit image optimization options were introduced in macOS 13.4.
+        // On earlier supported systems, use the existing validated PDF rewrite.
+        if #available(macOS 13.4, *) {
+            if quality < 0.8 { options[.saveImagesAsJPEGOption] = true }
+            if quality < 0.4 { options[.optimizeImagesForScreenOption] = true }
+        }
+        guard let data = doc.dataRepresentation(options: options), let out = PDFDocument(data: data),
+              out.pageCount == doc.pageCount, !out.isLocked else { throw error("Cannot verify compressed PDF.") }
+        for i in 0..<doc.pageCount {
             if cancelled() { throw CancellationError() }
-            try autoreleasepool {
-            guard let page = doc.page(at: index) else { throw error("Cannot read page.") }
-            let bounds = page.bounds(for: .mediaBox)
-            let scale = min(dpi / 72, 4000 / max(bounds.width, bounds.height))
-            guard scale.isFinite, scale > 0, bounds.width > 0, bounds.height > 0 else { throw error("Invalid page size.") }
-            let size = NSSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
-            let thumb = page.thumbnail(of: size, for: .mediaBox)
-            guard let tiff = thumb.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff), let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]), let image = NSImage(data: jpeg) else { throw error("Cannot compress page.") }
-            image.size = bounds.size
-            guard let newPage = PDFPage(image: image) else { throw error("Cannot create compressed page.") }
-            out.insert(newPage, at: out.pageCount)
+            guard let a = doc.page(at: i), let b = out.page(at: i), a.string == b.string,
+                  a.rotation == b.rotation, a.bounds(for: .mediaBox) == b.bounds(for: .mediaBox),
+                  a.bounds(for: .cropBox) == b.bounds(for: .cropBox),
+                  a.annotations.count == b.annotations.count,
+                  zip(a.annotations, b.annotations).allSatisfy({ $0.0.type == $0.1.type && $0.0.bounds == $0.1.bounds && $0.0.url == $0.1.url && $0.0.widgetStringValue == $0.1.widgetStringValue }) else {
+                throw error("Compression changed page content or annotations. Original preserved.")
             }
         }
-        guard let data = out.dataRepresentation() else { throw error("Cannot write PDF.") }; return data
+        guard (doc.outlineRoot?.numberOfChildren ?? 0) == (out.outlineRoot?.numberOfChildren ?? 0) else { throw error("Compression changed document bookmarks.") }
+        return data
     }
     static var libreOffice: String? {
         let candidates = ["/Applications/LibreOffice.app/Contents/MacOS/soffice", NSHomeDirectory() + "/Applications/LibreOffice.app/Contents/MacOS/soffice"]
@@ -81,7 +91,13 @@ enum PDFToolkit {
             }
             let output = folder.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".pdf")
             guard process.terminationStatus == 0, let doc = PDFDocument(url: output), doc.pageCount > 0 else { throw error("Word conversion failed: \(url.lastPathComponent)") }
-            for n in 0..<doc.pageCount { guard let page = doc.page(at: n)?.copy() as? PDFPage else { throw error("Cannot copy converted page.") }; result.insert(page, at: result.pageCount) }
+            for n in 0..<doc.pageCount {
+                if cancelled() { throw CancellationError() }
+                try autoreleasepool {
+                    guard let page = doc.page(at: n)?.copy() as? PDFPage else { throw error("Cannot copy converted page.") }
+                    result.insert(page, at: result.pageCount)
+                }
+            }
         }
         guard let data = result.dataRepresentation() else { throw error("Cannot save converted PDF.") }; return data
     }

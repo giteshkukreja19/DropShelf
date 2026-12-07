@@ -54,7 +54,6 @@ struct CollapsedShelfView: View {
                     .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(Color.primary.opacity(0.55))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .matchedGeometryEffect(id: ShelfMatchedGeometry.card, in: namespace)
 
                 GrabHandle(onTap: onDock, onEdge: onDock)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -79,9 +78,6 @@ struct CollapsedShelfView: View {
                     onDragEnd: onDragEnd,
                     onOpen: onOpenDocuments
                 )
-                .scaleEffect(stackHovering ? 1.03 : 1.0)
-                .animation(.spring(response: 0.32, dampingFraction: 0.72), value: stackHovering)
-                
                 .onDisappear { hoverTask?.cancel() }
                 .onChange(of: activation) { _ in scheduleHover(stackHovering) }
                 .onChange(of: isDragging) { dragging in if dragging { scheduleHover(false) } }
@@ -136,67 +132,54 @@ private struct StackedDocumentPreview: View {
 
     var onOpen: () -> Void = {}
 
-    private struct Layer {
-        let rotation: Double
-        let x: CGFloat
-        let y: CGFloat
-        let scale: CGFloat
-        let opacity: Double
-    }
-
-    private let layerTable: [Layer] = [
-        .init(rotation:   9, x:   7, y:  -5, scale: 0.82, opacity: 0.80),
-        .init(rotation:  -9, x:  -9, y:  -2, scale: 0.86, opacity: 0.90),
-        .init(rotation:   4, x:   5, y:   2, scale: 0.92, opacity: 0.96),
-        .init(rotation:   0, x:   0, y:   0, scale: 1.0,  opacity: 1.0),
-    ]
-
     private var visibleStack: [ShelfItem] {
-        Array(items.suffix(layerTable.count))
+        Array(items.suffix(ShelfCompactPreviewGeometry.maximumVisible))
     }
 
     var body: some View {
         let stack = visibleStack
-        let layerStart = layerTable.count - stack.count
-
         ZStack {
             ForEach(Array(stack.enumerated()), id: \.element.id) { idx, item in
-                let layer = layerTable[layerStart + idx]
-                let isFront = idx == stack.count - 1
-
-                cardView(for: item, isFront: isFront)
-                    .overlay(
-                        Group {
-                            if isFront {
-                                ShelfDragOverlay(
-                                    provider: { items.compactMap { $0.fileURL } },
-                                    onStart: onDragStart,
-                                    onEnd: onDragEnd,
-                                    menuBuilder: { [manager, shelfID] in
-                                        // The collapsed stack represents the
-                                        // whole shelf, not a single item — show
-                                        // the same shelf-level menu the chevron
-                                        // button shows in the expanded header.
-                                        ShelfActionMenuBuilder.make(
-                                            manager: manager,
-                                            shelfID: shelfID
-                                        )
-                                    },
-                                    onDoubleClick: { onOpen() },
-                                    allowsShelfCelebration: true
-                                )
-                            }
-                        }
-                    )
-                    .rotationEffect(.degrees(layer.rotation))
-                    .offset(x: layer.x, y: layer.y)
-                    .scaleEffect(layer.scale)
-                    .opacity(layer.opacity)
-                    .zIndex(Double(idx))
+                let slot = ShelfCompactPreviewGeometry.slot(index: idx, count: stack.count)
+                Group {
+                    if stack.count == 1 {
+                        cardView(for: item, isFront: true)
+                    } else {
+                        stackedCard(for: item, isFront: idx == stack.count - 1)
+                    }
+                }
+                .scaleEffect(slot.scale)
+                .rotationEffect(.degrees(slot.rotation))
+                .offset(x: slot.x, y: slot.y)
+                .zIndex(Double(idx))
+                .allowsHitTesting(false)
             }
         }
-        .frame(width: 160, height: 170)
-        .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeInOut(duration: 0.2), value: items.map(\.id))
+        .frame(width: ShelfCompactPreviewGeometry.stackSize.width,
+               height: ShelfCompactPreviewGeometry.stackSize.height)
+        .overlay {
+            ShelfDragOverlay(
+                provider: { items.compactMap { $0.fileURL } },
+                onStart: onDragStart, onEnd: onDragEnd,
+                menuBuilder: { [manager, shelfID] in
+                    ShelfActionMenuBuilder.make(manager: manager, shelfID: shelfID)
+                }, onDoubleClick: { onOpen() }, visibleCardSize: {
+                    guard stack.count == 1, let item = stack.first else { return CGSize(width: 132, height: 146) }
+                    return item.type == .image ? Self.cardSize(for: item) : CGSize(width: 92, height: 118)
+                }, allowsShelfCelebration: true
+            )
+        }
+        // A stable snapshot of the newest previews. No geometry morph while
+        // Quick Look completes or a batch of files is arriving.
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .accessibilityLabel(Text("\(items.count) files"))
+    }
+
+    private func stackedCard(for item: ShelfItem, isFront: Bool) -> some View {
+        ShelfStackedCard(item: item, isFront: isFront)
     }
 
     /// Card footprint that honors the image's true aspect ratio so a landscape
@@ -212,7 +195,7 @@ private struct StackedDocumentPreview: View {
             if let s = item.pixelSize, s.width > 0, s.height > 0 {
                 return s.width / s.height
             }
-            return item.thumbnail.flatMap(aspectRatio(of:))
+            return nil // Thumbnail arrival must not change the card footprint.
         }()
         guard let aspect, aspect.isFinite, aspect > 0
         else { return portraitFallback }
@@ -223,26 +206,12 @@ private struct StackedDocumentPreview: View {
         }
     }
 
-    private static func aspectRatio(of image: NSImage) -> CGFloat? {
-        // Pixel dimensions on the underlying representation are the most
-        // reliable source — NSImage.size can lie when the image has multiple
-        // reps or has been resized by Quick Look.
-        if let rep = image.representations.first {
-            let w = CGFloat(rep.pixelsWide)
-            let h = CGFloat(rep.pixelsHigh)
-            if w > 0, h > 0 { return w / h }
-        }
-        let s = image.size
-        if s.width > 0, s.height > 0 { return s.width / s.height }
-        return nil
-    }
-
     @ViewBuilder
     private func cardView(for item: ShelfItem, isFront: Bool) -> some View {
         if item.type == .image {
             let size = Self.cardSize(for: item)
             Group {
-                if item.thumbnailIsIcon {
+                if item.thumbnailIsIcon || item.thumbnail == nil {
                     // QL preview pending — show a quiet skeleton sized at
                     // the photo's real aspect, not the JPEG-icon's aspect.
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -266,9 +235,8 @@ private struct StackedDocumentPreview: View {
             }
             .frame(width: size.width, height: size.height)
             .shadow(color: .black.opacity(isFront ? 0.28 : 0.18),
-                    radius: isFront ? 14 : 8,
+                    radius: items.count > 1 ? 4 : (isFront ? 14 : 8),
                     x: 0, y: isFront ? 6 : 3)
-            .modifier(FrontMatchedGeometry(active: isFront, namespace: namespace))
         } else if item.thumbnailIsIcon, let thumb = item.thumbnail {
             Image(nsImage: thumb)
                 .resizable()
@@ -276,9 +244,8 @@ private struct StackedDocumentPreview: View {
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 92, height: 118)
                 .shadow(color: .black.opacity(isFront ? 0.28 : 0.18),
-                        radius: isFront ? 14 : 8,
+                        radius: items.count > 1 ? 4 : (isFront ? 14 : 8),
                         x: 0, y: isFront ? 6 : 3)
-                .modifier(FrontMatchedGeometry(active: isFront, namespace: namespace))
         } else {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color.white.opacity(0.97))
@@ -293,13 +260,53 @@ private struct StackedDocumentPreview: View {
                 )
                 .frame(width: 92, height: 118)
                 .shadow(color: .black.opacity(isFront ? 0.20 : 0.14),
-                        radius: isFront ? 18 : 12,
+                        radius: items.count > 1 ? 4 : (isFront ? 18 : 12),
                         x: 0, y: isFront ? 10 : 6)
                 .shadow(color: .black.opacity(0.06), radius: 2, x: 0, y: 1)
-                .modifier(FrontMatchedGeometry(active: isFront, namespace: namespace))
         }
     }
 
+}
+
+/// Stable outer slot preserves the existing overlapping geometry. The inner
+/// image surface uses the true photo aspect ratio and never paints white.
+struct ShelfStackedCard: View {
+    let item: ShelfItem
+    let isFront: Bool
+
+    var body: some View {
+        Group {
+            if item.type == .image {
+                let size = ShelfCompactPreviewGeometry.imageSize(pixelSize: item.pixelSize)
+                Group {
+                    if let thumb = item.thumbnail, !item.thumbnailIsIcon {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    } else {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.primary.opacity(0.08))
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.white.opacity(0.98))
+                    .overlay { ThumbnailView(item: item).padding(6) }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+                    }
+            }
+        }
+        .frame(width: ShelfCompactPreviewGeometry.cardSize.width,
+               height: ShelfCompactPreviewGeometry.cardSize.height)
+        .shadow(color: .black.opacity(isFront ? 0.18 : 0.10),
+                radius: isFront ? 5 : 2, x: 0, y: 2)
+    }
 }
 
 private struct ThumbnailView: View {
@@ -350,7 +357,6 @@ private struct EmptyStackPreview: View {
         }
         .padding(.horizontal, 8)
         .frame(width: 92, height: 118)
-        .matchedGeometryEffect(id: ShelfMatchedGeometry.card, in: namespace)
     }
 }
 
@@ -451,24 +457,6 @@ struct GrabHandle: View {
     }
 }
 
-enum ShelfMatchedGeometry {
-    static let card = "shelf.card"
-}
-
-private struct FrontMatchedGeometry: ViewModifier {
-    let active: Bool
-    let namespace: Namespace.ID
-
-    func body(content: Content) -> some View {
-        if active {
-            content.matchedGeometryEffect(id: ShelfMatchedGeometry.card, in: namespace)
-        } else {
-            content
-        }
-    }
-}
-
-
 struct ShelfWindowDragHandle: NSViewRepresentable {
     var onDoubleTap: (() -> Void)? = nil
     var onTap: (() -> Void)? = nil
@@ -528,7 +516,8 @@ final class ShelfWindowDragView: NSView {
         let dx = point.x - startMouse.x, dy = point.y - startMouse.y
         guard moved || hypot(dx, dy) > 3 else { return }
         moved = true
-        window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+        let next = NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy)
+        if window.frame.origin != next { window.setFrameOrigin(next) }
     }
     override func mouseUp(with event: NSEvent) {
         guard startMouse != nil else { return }
@@ -542,6 +531,8 @@ final class ShelfWindowDragView: NSView {
             }
             return
         }
+        if event.modifierFlags.contains(.option), let window,
+           (NSApp.delegate as? AppDelegate)?.mergeDraggedShelf(window: window, point: NSEvent.mouseLocation) == true { return }
         if let onMoved { onMoved(); return }
         let enabled = UserDefaults.standard.object(forKey: "shelf.edgeDock") as? Bool ?? true
         let point = NSEvent.mouseLocation

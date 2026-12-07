@@ -1,8 +1,10 @@
 import AppKit
 import Combine
+import Darwin
 import IOKit.pwr_mgt
 import Sparkle
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct ShelfDemoApp {
@@ -14,7 +16,27 @@ struct ShelfDemoApp {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
-        guard InstallerLifecycle.allowLaunch(), ShelfDataLocation.prepare() else { return }
+        guard InstallerLifecycle.allowLaunch() else { return }
+        // Same-bundle preview builds must not open a second shelf store.
+        // Separate bundle IDs (e.g. Beta) use separate locks.
+        let lockDirectory = ShelfDataLocation.defaultParent.appendingPathComponent("DropShelf Instance Locks", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: lockDirectory, withIntermediateDirectories: true) }
+        catch { ShelfDataLocation.alert("DropShelf could not start", error.localizedDescription); return }
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.boski.dropshelf"
+        let lockPath = lockDirectory.appendingPathComponent(bundleID + ".lock").path
+        let lockFD = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard lockFD >= 0 else { ShelfDataLocation.alert("DropShelf could not start", "Could not open its instance lock."); return }
+        defer { Darwin.close(lockFD) }
+        guard Darwin.lockf(lockFD, F_TLOCK, 0) == 0 else { return }
+        // Older Beta builds may still use the legacy database filename in
+        // the same data directory. Never migrate while that build is running.
+        if NSWorkspace.shared.runningApplications.contains(where: {
+            $0.bundleURL?.lastPathComponent.lowercased() == "dropshelf beta.app"
+        }) {
+            ShelfDataLocation.alert("Quit DropShelf Beta first", "The older Beta cannot read the encrypted shelf database. Quit it before opening this version and do not use it with the same data directory.")
+            return
+        }
+        guard ShelfDataLocation.prepare() else { return }
         let delegate = AppDelegate()
         app.delegate = delegate
 
@@ -25,6 +47,15 @@ struct ShelfDemoApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private var statusIconSignature: String?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var resourceRecoveryTask: Task<Void, Never>?
+    private var lastShelfMembership: [ShelfMembership]?
+    private struct ShelfMembership: Equatable {
+        let id: UUID
+        let count: Int
+        let hasFiles: Bool
+    }
     private let manager = ShelfManager()
     private let folderMonitor = ShelfFolderMonitor()
     private var monitoredShelves: [UUID: UUID] = [:]
@@ -33,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // One panel per shelf.
     private var panels: [UUID: FloatingPanel<ShelfContainerView>] = [:]
     private var expandedShelfIDs: Set<UUID> = []
+    private var expandedContentMetrics: [UUID: ShelfExpandedContentMetrics] = [:]
 
     private var shakeReleaseGlobalMonitor: Any?
     private var shakeReleaseLocalMonitor: Any?
@@ -42,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Shelves created via shake auto-close when emptied; menu-created shelves don't.
     private var ephemeralShelfIDs: Set<UUID> = []
     private var shelvesCancellable: AnyCancellable?
+    private var dragLifecycleCancellable: AnyCancellable?
 
     // Conversion service — owns all in-progress format conversions.
     private let conversionService = ConversionService()
@@ -53,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var ocrCompletedSearchableCancellable: AnyCancellable?
     private var ocrCompletedExtractedCancellable: AnyCancellable?
     private var ocrFailedCancellable: AnyCancellable?
+    private var islandProgressCancellable: AnyCancellable?
 
     // Sparkle-driven auto-update — owns SPUStandardUpdaterController.
     private let updateController = UpdateController()
@@ -63,8 +97,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toastHideTimer: Timer?
     private let toastVisibleDuration: TimeInterval = 2.5
 
-    // Settings window (accessory app — created lazily, reused).
+    // Settings window (accessory app — created lazily, released on close).
     private var settingsWindow: NSWindow?
+    private weak var recentStatusMenu: NSMenu?
 
     // Hourly check that prunes shelves whose last activity is older than the
     // user's configured retention duration (in @AppStorage as `shelf.expiryDays`).
@@ -94,21 +129,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var parkJobs: [UUID: Task<Void, Never>] = [:]
     private var parkTokens: [UUID: UUID] = [:]
 
-    // Outside-click watcher: a single global mouse-down monitor that's
-    // always installed; the "shelf.closeOnOutsideClick" flag is checked
-    // inside the handler so toggling the setting takes effect immediately
-    // without needing to install/uninstall the monitor.
+    // Install the global mouse-down monitor only while the feature is enabled.
+    // The preferences observer reconciles its lifetime when the setting changes.
     private var outsideClickMonitor: Any?
     private var shortcutGlobalMonitor: Any?
     private var shortcutLocalMonitor: Any?
     private var pasteMonitor: Any?
     private var screenCaptureActive = false
     private var clipboardTimer: Timer?
+    private var clipboardPreferencesObserver: NSObjectProtocol?
+    private var missingSweepInterval: TimeInterval?
+    private var folderMonitoringRequested = false
     private var clipboardChangeCount = 0
     private var clipboardWasEnabled = false
     private var welcomeWindow: NSWindow?
     func refreshKeyboardCleaningPin() {
-        if let menu = statusItem?.menu { rebuildStatusMenu(menu) }
+        // Seed the menu once; subsequent changes are reflected on next opening.
+        if let menu = statusItem?.menu, menu.items.isEmpty { rebuildStatusMenu(menu) }
     }
 
     @objc func openKeyboardCleaning() { KeyboardCleaningController.shared.show() }
@@ -118,7 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 440), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Welcome to DropShelf"
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: ShelfQuickGuideView(whatsNew: false, onFinish: { [weak window] in window?.close() }))
+        ShelfPopupWindowAppearance.apply(to: window)
+        window.contentViewController = NSHostingController(rootView: ShelfQuickGuideView(whatsNew: false, onFinish: { [weak window] in window?.close() }).shelfPopupSurface())
         welcomeWindow = window
         UserDefaults.standard.set(true, forKey: "guide.welcomeShown")
         window.center()
@@ -126,9 +164,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func pollClipboard() {
-        let pb = NSPasteboard.general
+    private func updateClipboardMonitoring() {
         let enabled = UserDefaults.standard.bool(forKey: "clipboard.autoCollect")
+        if enabled == (clipboardTimer != nil) { return }
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+        clipboardWasEnabled = enabled
+        clipboardChangeCount = NSPasteboard.general.changeCount
+        guard enabled else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollClipboard() }
+        }
+        timer.tolerance = 0.3
+        clipboardTimer = timer
+    }
+
+    private func pollClipboard() {
+        let enabled = UserDefaults.standard.bool(forKey: "clipboard.autoCollect")
+        guard enabled else { updateClipboardMonitoring(); return }
+        let pb = NSPasteboard.general
         guard enabled, clipboardWasEnabled else { clipboardWasEnabled = enabled; clipboardChangeCount = pb.changeCount; return }
         guard pb.changeCount != clipboardChangeCount else { return }
         clipboardChangeCount = pb.changeCount
@@ -151,6 +205,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isDropping = dropTargetActive
         let isAwake = isKeepAwake
         let style = UserDefaults.standard.string(forKey: "shelf.menuBarIconStyle") ?? "Traditional"
+        let signature = "\(isDropping)|\(isAwake)|\(style)"
+        guard statusIconSignature != signature else { return }
+        statusIconSignature = signature
         if !isDropping && !isAwake && style != "Traditional",
            let image = NSImage(systemSymbolName: style == "Stack" ? "square.stack" : "square.fill", accessibilityDescription: "DropShelf") {
             image.isTemplate = true
@@ -255,10 +312,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let preferred = ShelfExpandedGeometry.preferred(percent: percent, fixed: fixed,
             custom: defaults.string(forKey: ShelfExpandedGeometry.dimensionsKey) ?? "", visible: visible)
         if fixed { return preferred }
-        let count = manager.items(of: shelfID).count
+        let metrics = expandedContentMetrics[shelfID]
+        let count = metrics?.count ?? manager.items(of: shelfID).count
         let isList = defaults.string(forKey: "shelf.viewMode") == "list"
         let width = ShelfExpandedGeometry.adaptiveWidth(maximum: preferred.width, count: count, isList: isList)
-        let height = ShelfExpandedGeometry.adaptiveHeight(width: width, count: count, isList: isList, maximum: preferred.height)
+        let showsSearch = metrics?.showsSearch ?? (defaults.object(forKey: "shelf.showSearch") as? Bool ?? true)
+        let height = ShelfExpandedGeometry.adaptiveHeight(width: width, count: count, isList: isList, maximum: preferred.height, showsSearch: showsSearch)
         return NSSize(width: width, height: height)
     }
 
@@ -267,27 +326,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var preDockFrames: [UUID: NSRect] = [:]
     private var dockedFrames: [UUID: NSRect] = [:]
     private var windowMoveObserver: NSObjectProtocol?
-    private var suppressMoveCheck = false
+    private var animatedPanelMoves: [ObjectIdentifier: UUID] = [:]
+    private var deferredShelfResizeIDs: Set<UUID> = []
+    private var shelfModeResizeCompletions: [UUID: () -> Void] = [:]
 
     // MARK: - Lifecycle
 
     func restartFolderMonitoring() {
-        folderMonitor.stop()
-        guard ShelfAutomationPreferences.monitoringEnabled else { return }
+        let requested = ShelfModuleLifecyclePolicy.monitorsEnabled(
+            preference: ShelfAutomationPreferences.monitoringEnabled,
+            enabledRuleCount: ShelfAutomationPreferences.rules().filter(\.enabled).count)
+        guard requested != folderMonitoringRequested else { return }
+        folderMonitoringRequested = requested
+        if !requested { folderMonitor.stop(); return }
         folderMonitor.start { [weak self] rule, urls in
             guard let self else { return }
             let existing = self.monitoredShelves[rule.id]
             let id: UUID
             if !rule.newShelf, let existing, self.manager.shelf(id: existing) != nil { id = existing }
             else { id = self.manager.createShelf(); self.monitoredShelves[rule.id] = id; self.manager.renameShelf(id: id, to: URL(fileURLWithPath: rule.path).lastPathComponent) }
-            for url in urls where !self.manager.containsFile(url: url, in: id) { _ = self.manager.addFile(url: url, to: id) }
+            // Bound each UI insertion batch; give the run loop a chance to handle Settings and input.
+            for offset in stride(from: 0, to: urls.count, by: 12) {
+                guard !Task.isCancelled, ShelfAutomationPreferences.monitoringEnabled else { break }
+                let chunk = Array(urls[offset..<min(offset + 12, urls.count)])
+                self.manager.addFiles(urls: chunk, to: id)
+                if offset + 12 < urls.count { try? await Task.sleep(nanoseconds: 10_000_000) }
+            }
             if !self.manager.items(of: id).isEmpty, self.panels[id]?.isVisible != true { self.openPanel(for: id, nearCursor: false) }
+            if !urls.isEmpty { NotchIsland.shared.notifyWorkflow("Folder monitoring", detail: "\(urls.count) file(s) detected") }
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Scratch cleanup is off the UI thread and leases exclude active editors.
+        Task.detached(priority: .utility) { ShelfVideoWorkspace.cleanAbandoned() }
         restartFolderMonitoring()
+        NotchIsland.shared.start()
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let visible = Set(self.panels.filter { $0.value.isVisible || $0.value.attachedSheet != nil }.keys)
+                self.manager.trimThumbnailCache(keeping: visible, forceCacheEviction: true)
+            }
+        }
+        memoryPressureSource = pressure
+        pressure.resume()
+        NotificationCenter.default.addObserver(self, selector: #selector(resourceWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
         let defaults = UserDefaults.standard
+        // Prior releases could retain fixed dimensions and never auto-fit.
+        // Start in automatic mode once; deliberate future fixed-size choices remain available.
+        ShelfExpandedGeometry.migrateAutoFit(defaults)
         if !defaults.bool(forKey: "shelf.compactLayoutMigration2") {
             if defaults.string(forKey: ShelfExpandedGeometry.dimensionsKey) == "520,340" {
                 defaults.removeObject(forKey: ShelfExpandedGeometry.dimensionsKey)
@@ -312,6 +401,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shakeDetector.shouldSuppressAutomatic = { [weak self] in
             self?.panels.values.contains(where: { $0.isVisible }) ?? false
         }
+        shakeDetector.onFileDrag = { dragging in
+            MainActor.assumeIsolated {
+                ShelfStandaloneNotchDrop.shared.update(dragging: dragging)
+            }
+        }
         shakeDetector.onShake = { [weak self] in self?.handleShake() }
         shakeDetector.start()
 
@@ -321,11 +415,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         installPasteShortcut()
         installShelfShortcuts()
-        clipboardChangeCount = NSPasteboard.general.changeCount
-        clipboardWasEnabled = UserDefaults.standard.bool(forKey: "clipboard.autoCollect")
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollClipboard() }
+        clipboardPreferencesObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateClipboardMonitoring()
+                self?.installOutsideClickWatcher()
+                self?.restartFolderMonitoring()
+                self?.reconcileMissingFileSweepTimer()
+            }
         }
+        updateClipboardMonitoring()
         InstallerLifecycle.ejectAfterInstalledLaunch()
         refreshKeyboardCleaningPin()
         DispatchQueue.main.async { [weak self] in self?.showFirstLaunchGuide() }
@@ -333,11 +431,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         shelvesCancellable = manager.$shelves
             .sink { [weak self] shelves in
-                self?.reconcileEmptyEphemeralShelves(shelves)
-                self?.checkAutoPark(shelves)
+                guard let self else { return }
+                let membership = shelves.map { shelf in
+                    ShelfMembership(id: shelf.id, count: shelf.items.count,
+                                    hasFiles: shelf.items.contains { $0.type != .text && $0.fileURL != nil })
+                }
+                guard self.lastShelfMembership != membership else { return }
+                self.lastShelfMembership = membership
+                self.reconcileEmptyEphemeralShelves(shelves)
+                self.checkAutoPark(shelves)
+                // @Published sends before assignment; read the committed model next turn.
+                DispatchQueue.main.async { [weak self] in self?.reconcileMissingFileSweepTimer() }
             }
 
         installOutsideClickWatcher()
+        dragLifecycleCancellable = manager.$isDragging.removeDuplicates().dropFirst().sink { [weak self] dragging in
+            if !dragging { self?.scheduleResourceRecovery() }
+        }
 
         duplicateToastCancellable = manager.duplicateRejected
             .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)
@@ -345,10 +455,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.showDuplicateToast(for: shelfID)
             }
 
+        islandProgressCancellable = Publishers.CombineLatest(conversionService.$progress, ocrService.$progress)
+            .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)
+            .sink { conversion, ocr in NotchIsland.shared.updateProgress(conversion: conversion, ocr: ocr) }
+
         conversionCompletedCancellable = conversionService.completed
             .sink { [weak self] (url, shelfID) in
                 guard let self else { return }
                 self.manager.addFile(url: url, to: shelfID)
+                NotchIsland.shared.notifyWorkflow("Conversion finished", detail: url.lastPathComponent)
             }
 
         conversionFailedCancellable = conversionService.failed
@@ -361,11 +476,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ocrCompletedSearchableCancellable = ocrService.completedSearchable
             .sink { [weak self] (url, shelfID) in
                 self?.manager.addFile(url: url, to: shelfID)
+                NotchIsland.shared.notifyWorkflow("Searchable PDF ready", detail: url.lastPathComponent)
             }
 
         ocrCompletedExtractedCancellable = ocrService.completedExtracted
             .sink { [weak self] (text, shelfID) in
                 self?.manager.addText(text, to: shelfID)
+                NotchIsland.shared.notifyWorkflow("Text extracted", detail: "Added to shelf")
             }
 
         ocrFailedCancellable = ocrService.failed
@@ -376,32 +493,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         runShelfExpiryPrune()
         expiryTimer = Timer.scheduledTimer(
-            withTimeInterval: 60, repeats: true
+            withTimeInterval: 120, repeats: true
         ) { [weak self] _ in
             Task { @MainActor in self?.runShelfExpiryPrune() }
         }
 
-        // Sweep stale entries (files trashed from Finder while we were idle).
-        // App activation isn't reliable for an accessory app, so back it up
-        // with a low-frequency timer that runs unconditionally — fileExists
-        // is cheap and the worst case is a few dozen stat calls per tick.
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleAppOrFocusChange),
-            name: NSApplication.didBecomeActiveNotification,
-            object: nil
-        )
+        expiryTimer?.tolerance = 20
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppOrFocusChange),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(toolLifecycleChanged),
+                                               name: .shelfToolLifecycleChanged, object: nil)
         manager.scheduleMissingFileSweep()
-        missingFileSweepTimer = Timer.scheduledTimer(
-            withTimeInterval: 2.0, repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in self?.manager.scheduleMissingFileSweep() }
+        reconcileMissingFileSweepTimer()
+    }
+
+    // An empty/text-only store has no disk sweep timer. Otherwise use the
+    // real maintenance interval, not a 10s heartbeat that mostly does nothing.
+    private func reconcileMissingFileSweepTimer() {
+        let visible = panels.values.contains { $0.isVisible }
+        let interval = ShelfModuleLifecyclePolicy.sweepInterval(hasFiles: manager.hasFileItems,
+            visible: visible, constrained: ShelfCorePolicy.energyConstrained)
+        guard interval != missingSweepInterval else { return }
+        missingFileSweepTimer?.invalidate(); missingFileSweepTimer = nil
+        missingSweepInterval = interval
+        guard let interval else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.manager.scheduleMissingFileSweep()
+                self?.reconcileMissingFileSweepTimer()
+            }
         }
+        timer.tolerance = interval * 0.25
+        missingFileSweepTimer = timer
     }
 
     @objc private func handleAppOrFocusChange() {
+        updateClipboardMonitoring()
+        installOutsideClickWatcher()
         manager.scheduleMissingFileSweep()
+        reconcileMissingFileSweepTimer()
     }
+
+    @objc private func toolLifecycleChanged() { scheduleResourceRecovery() }
 
     private func runShelfExpiryPrune() {
         let days = UserDefaults.standard.integer(forKey: "shelf.expiryDays")
@@ -410,8 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard days != 0, !manager.isDragging, !screenCaptureActive else { return }
         let removed = manager.pruneShelves(olderThanDays: days)
         for shelfID in removed {
-            panels[shelfID]?.orderOut(nil)
-            panels.removeValue(forKey: shelfID)
+            discardShelfPanel(shelfID)
             ephemeralShelfIDs.remove(shelfID)
         }
         if manager.shelves.isEmpty {
@@ -431,7 +563,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
         MainActor.assumeIsolated {
-            self.rebuildStatusMenu(menu)
+            if menu === self.recentStatusMenu {
+                _ = self.buildRecentShelvesMenu(menu)
+            } else if menu === self.statusItem?.menu {
+                self.rebuildStatusMenu(menu)
+            }
         }
     }
 
@@ -454,11 +590,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         keepAwake.target = self
         keepAwake.state = isKeepAwake ? .on : .off
-        menu.addItem(keepAwake)
+        if ShelfStatusMenuPreference.keepAwake.visible || isKeepAwake { menu.addItem(keepAwake) }
 
         let activateFor = NSMenuItem(title: L("Activate for"), action: nil, keyEquivalent: "")
         activateFor.submenu = buildKeepAwakeDurationsMenu()
-        menu.addItem(activateFor)
+        if ShelfStatusMenuPreference.activateFor.visible { menu.addItem(activateFor) }
 
         menu.addItem(.separator())
 
@@ -469,7 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         newShelf.target = self
         ShelfShortcut.new.configure(newShelf)
-        menu.addItem(newShelf)
+        if ShelfStatusMenuPreference.newShelf.visible { menu.addItem(newShelf) }
 
         let newFromClip = NSMenuItem(
             title: "Clipboard Shelf",
@@ -478,7 +614,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         newFromClip.target = self
         ShelfShortcut.clipboard.configure(newFromClip)
-        menu.addItem(newFromClip)
+        if ShelfStatusMenuPreference.clipboard.visible { menu.addItem(newFromClip) }
+        if ShelfStatusMenuPreference.productivity.visible {
+            let tools = NSMenuItem(title: "Productivity Tools", action: #selector(openCommandBar), keyEquivalent: "k")
+            tools.target = self; ShelfShortcut.commandBar.configure(tools)
+            menu.addItem(tools)
+        }
 
         let captureScreen = NSMenuItem(
             title: L("Capture Screen Text…"),
@@ -487,27 +628,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         captureScreen.target = self
         ShelfShortcut.capture.configure(captureScreen)
-        menu.addItem(captureScreen)
-        if KeyboardCleaningController.enabled && UserDefaults.standard.bool(forKey: "keyboardCleaning.pin") {
+        if ShelfStatusMenuPreference.captureText.visible { menu.addItem(captureScreen) }
+        if KeyboardCleaningController.enabled && ShelfStatusMenuPreference.keyboardCleaning.visible {
             let item = NSMenuItem(title: "Keyboard Cleaning…", action: #selector(openKeyboardCleaning), keyEquivalent: "")
             item.target = self
             ShelfShortcut.keyboardCleaning.configure(item)
             menu.addItem(item)
         }
         if #available(macOS 15.0, *) {
-            let recorder = ShelfScreenRecorder.shared
-            if UserDefaults.standard.bool(forKey: "recorder.enabled") || recorder.busy {
-                let item = NSMenuItem(title: recorder.busy ? "Stop Screen Recording" : "Record Screen…", action: #selector(toggleScreenRecording), keyEquivalent: "")
-                (recorder.busy ? ShelfShortcut.stopRecording : ShelfShortcut.recordingControls).configure(item)
+            let recorder = ShelfScreenRecorder.existing
+            let busy = recorder?.busy == true
+            if (UserDefaults.standard.bool(forKey: "recorder.featureEnabled") && ShelfStatusMenuPreference.captureStudio.visible) || busy {
+                let item = NSMenuItem(title: busy ? "Stop Screen Recording" : "Record Screen…", action: #selector(toggleScreenRecording), keyEquivalent: "")
+                (busy ? ShelfShortcut.stopRecording : ShelfShortcut.recordingControls).configure(item)
                 item.target = self
-                item.isEnabled = !recorder.busy || recorder.recording
+                item.isEnabled = !busy || recorder?.recording == true
                 menu.addItem(item)
             }
         }
 
         let recent = NSMenuItem(title: L("Recent Shelves"), action: nil, keyEquivalent: "")
-        recent.submenu = buildRecentShelvesMenu()
-        menu.addItem(recent)
+        if ShelfStatusMenuPreference.recentShelves.visible {
+            let submenu = NSMenu()
+            submenu.addItem(NSMenuItem(title: "Loading…", action: nil, keyEquivalent: ""))
+            submenu.delegate = self
+            recentStatusMenu = submenu
+            recent.submenu = submenu
+            menu.addItem(recent)
+        } else { recentStatusMenu = nil }
         if ShelfFavouriteItems.enabled && ShelfFavouriteItems.showInMenuBar { menu.addItem(ShelfFavouriteItems.menuItem()) }
 
         menu.addItem(.separator())
@@ -529,7 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: ""
         )
         checkUpdates.target = updateController.updaterController
-        menu.addItem(checkUpdates)
+        if ShelfStatusMenuPreference.checkUpdates.visible { menu.addItem(checkUpdates) }
 
         let quit = NSMenuItem(
             title: L("Quit"),
@@ -537,6 +685,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: "q"
         )
         menu.addItem(quit)
+        // Hide redundant separators when a whole group is switched off.
+        for item in menu.items.reversed() where item.isSeparatorItem {
+            guard let i = menu.items.firstIndex(of: item) else { continue }
+            if i == 0 || i == menu.items.count - 1 || menu.items[i + 1].isSeparatorItem { menu.removeItem(item) }
+        }
     }
 
     @objc private func toggleKeepAwakeAction() {
@@ -618,6 +771,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return submenu
     }
 
+    // All new tools share one compact window and existing shelf state.
+    @objc private func openCommandBar() {
+        let commands: [ShelfProductivityCommand] = [
+            .init(title: "Clipboard History", symbol: "doc.on.clipboard", detail: "Search and reuse copied text, files and images", aliases: "pasteboard copy paste history") { [weak self] in self?.openClipboardHistory() },
+            .init(title: "Permanent Shelves", symbol: "pin.fill", detail: "Create and reopen pinned shelves") { [weak self] in self?.openPermanentShelves() },
+            .init(title: "Find Duplicate Files", symbol: "doc.on.doc", detail: "Compare file contents without deleting anything") { [weak self] in self?.openDuplicateFinder() },
+            .init(title: "Target Size Compression", symbol: "arrow.down.right.and.arrow.up.left", detail: "JPEG quality search with an actual KB limit") { [weak self] in self?.openTargetCompression() },
+            .init(title: "Multi-Step Automation", symbol: "arrow.triangle.branch", detail: "Run a saved JPEG processing workflow") { [weak self] in self?.openImageWorkflow() },
+            .init(title: "Pin Screenshot", symbol: "photo", detail: "Float the last screenshot or choose an image") { [weak self] in self?.pinScreenshot() },
+            .init(title: "New Shelf", symbol: "plus.square", detail: "Create an empty shelf") { [weak self] in self?.newShelfAction() },
+            .init(title: "Undo Last File Action", symbol: "arrow.uturn.backward", detail: manager.undoSnapshot?.menuTitle ?? "No reversible action recorded", enabled: manager.canUndo) { [weak self] in self?.manager.performUndo() },
+            .init(title: "Capture Screen Text", symbol: "text.viewfinder", detail: "Existing OCR tool") { [weak self] in self?.captureScreenTextAction() },
+            .init(title: "Capture Selected Area", symbol: "viewfinder", detail: "Capture a screen region", aliases: "screenshot snip crop", enabled: ShelfScreenshots.enabled) { ShelfScreenshots.shared.capture(.area) },
+            .init(title: "Clipboard Shelf", symbol: "tray.full", detail: "Open the existing clipboard shelf", aliases: "pasteboard") { [weak self] in self?.openClipboardShelf() },
+            .init(title: "Capture Window", symbol: "macwindow", detail: "Capture a window", aliases: "screenshot", enabled: ShelfScreenshots.enabled) { ShelfScreenshots.shared.capture(.window) },
+            .init(title: "Capture Entire Screen", symbol: "display", detail: "Capture the display", aliases: "screenshot", enabled: ShelfScreenshots.enabled) { ShelfScreenshots.shared.capture(.screen) },
+            .init(title: "Keyboard Cleaning", symbol: "keyboard", detail: "Open keyboard cleaning mode", enabled: KeyboardCleaningController.enabled) { [weak self] in self?.openKeyboardCleaning() },
+            .init(title: "Settings", symbol: "gearshape", detail: "Open DropShelf settings") { [weak self] in self?.openSettingsAction() }
+        ]
+        ShelfProductivityWindow.shared.show("DropShelf Command Bar", size: CGSize(width: 490, height: 430)) { ShelfCommandBarView(commands: commands) }
+    }
+    private func openClipboardHistory() {
+        ShelfProductivityWindow.shared.show("Clipboard History", size: CGSize(width: 520, height: 420)) {
+            ShelfClipboardHistoryView(manager: manager, openShelf: { [weak self] in self?.openClipboardShelf() })
+        }
+    }
+    private func openPermanentShelves() {
+        ShelfProductivityWindow.shared.show("Permanent Shelves", size: CGSize(width: 520, height: 360)) {
+            ShelfPermanentShelvesView(manager: manager, open: { [weak self] id in self?.openPanel(for: id, nearCursor: false) }, create: { [weak self] in self?.newPermanentShelf() })
+        }
+    }
+    private func newPermanentShelf() {
+        guard let name = PDFToolkit.prompt("New permanent shelf", detail: "This shelf is saved and excluded from automatic expiry.", initial: "Permanent Shelf") else { return }
+        let id = manager.createShelf(); manager.renameShelf(id: id, to: name); manager.setShelfPinned(id: id, true); manager.flushStore()
+        openPanel(for: id, nearCursor: false)
+    }
+    private func openDuplicateFinder() {
+        let picker = NSOpenPanel(); picker.title = "Choose files or folders to compare"; picker.canChooseFiles = true; picker.canChooseDirectories = true; picker.allowsMultipleSelection = true
+        guard picker.runModal() == .OK else { return }; let urls = picker.urls
+        ShelfProductivityWindow.shared.show("Duplicate File Finder", size: CGSize(width: 620, height: 430)) { ShelfDuplicateFinderView(selected: urls) }
+    }
+    private func openTargetCompression() {
+        let picker = NSOpenPanel(); picker.title = "Choose JPEG image"; picker.allowedContentTypes = [.jpeg]; picker.allowsMultipleSelection = false
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        guard let raw = PDFToolkit.prompt("Target size (KB)", detail: "JPEG only. 1 KB = 1,000 bytes. Dimensions stay unchanged. A new copy is created.", initial: "200") else { return }
+        guard let limit = ShelfProductivityPolicy.byteLimit(raw) else { ShelfDataLocation.alert("Invalid target", "Enter a whole number of KB between 1 and 1,000,000."); return }
+        ShelfProductivityWindow.shared.show("Target Size Compression", size: CGSize(width: 440, height: 310)) {
+            ShelfTargetCompressionView(source: url, limit: limit, onResult: { [weak self] output in
+                guard let self else { return }; _ = self.createIslandShelf([output])
+            })
+        }
+    }
+    private func openImageWorkflow() {
+        let picker = NSOpenPanel(); picker.title = "Choose JPEG images for workflow"; picker.allowedContentTypes = [.jpeg]; picker.allowsMultipleSelection = true
+        guard picker.runModal() == .OK, !picker.urls.isEmpty else { return }; let inputs = picker.urls
+        ShelfProductivityWindow.shared.show("Multi-Step Automation", size: CGSize(width: 500, height: 390)) {
+            ShelfImageWorkflowView(inputs: inputs, onResult: { [weak self] output in _ = self?.createIslandShelf(output) })
+        }
+    }
+    private func pinScreenshot() {
+        let last = ShelfScreenshots.shared.lastScreenshot
+        let alert = NSAlert(); alert.messageText = "Pin Screenshot"; alert.informativeText = "Keep an image floating above other windows. Only one pin is open at a time."
+        let hasLast = last.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        if hasLast { alert.addButton(withTitle: "Pin last screenshot") }
+        alert.addButton(withTitle: "Choose Image…"); alert.addButton(withTitle: "Cancel")
+        let result = alert.runModal()
+        if hasLast, result == .alertFirstButtonReturn, let last { ShelfPinnedScreenshot.shared.show(last); return }
+        guard result == (hasLast ? .alertSecondButtonReturn : .alertFirstButtonReturn) else { return }
+        let picker = NSOpenPanel(); picker.allowedContentTypes = [.image]; picker.allowsMultipleSelection = false
+        if picker.runModal() == .OK, let url = picker.url { ShelfPinnedScreenshot.shared.show(url) }
+    }
+
+    // One delayed recovery pass after closing windows, never a permanent timer.
+    private func scheduleResourceRecovery() {
+        resourceRecoveryTask?.cancel()
+        resourceRecoveryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.resourceRecoveryTask = nil
+            guard !self.manager.isDragging, !DragInitiatorView.hasActiveDrag else { return }
+            // A visible shelf or a running embedded tool protects its own content,
+            // but must not keep previews belonging to unrelated closed shelves alive.
+            let visible = Set(self.panels.filter { $0.value.isVisible || $0.value.attachedSheet != nil }.keys)
+            self.manager.trimThumbnailCache(keeping: visible)
+        }
+    }
+
+    @objc private func resourceWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === settingsWindow || window === welcomeWindow {
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, !window.isVisible else { return }
+                if self.settingsWindow === window {
+                    window.contentViewController = nil; self.settingsWindow = nil
+                }
+                if self.welcomeWindow === window {
+                    window.contentViewController = nil; self.welcomeWindow = nil
+                }
+            }
+        }
+        scheduleResourceRecovery()
+    }
+
+    private func discardShelfPanel(_ id: UUID) {
+        manager.suspendPreviewDemand(in: id)
+        guard let panel = panels.removeValue(forKey: id) else { return }
+        panel.orderOut(nil)
+        reconcileMissingFileSweepTimer()
+        // Do not dismantle a hosting hierarchy while executing its button action.
+        if panel.attachedSheet == nil && !ShelfToolRouter.activeShelves.contains(id) {
+            DispatchQueue.main.async { panel.contentView = nil }
+        }
+        scheduleResourceRecovery()
+    }
+
     @objc private func openSettingsAction() {
         if settingsWindow == nil {
             let hosting = NSHostingController(rootView: SettingsView())
@@ -627,7 +895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = "DropShelf Settings"
             window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
             window.isMovable = true
-            window.isMovableByWindowBackground = true
+            window.isMovableByWindowBackground = false
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
@@ -641,7 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let container = NSVisualEffectView(frame: hosting.view.frame)
             container.material = .sidebar
             container.blendingMode = .behindWindow
-            container.state = .followsWindowActiveState
+            container.state = .active
             let controller = NSViewController()
             controller.view = container
             controller.addChild(hosting)
@@ -659,6 +927,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.isReleasedWhenClosed = false
             window.center()
             window.setFrameAutosaveName("DropShelfSettingsWindowCompactV4")
+            window.initialFirstResponder = hosting.view
+            window.makeFirstResponder(hosting.view)
             settingsWindow = window
         }
         // Accessory app: temporarily bring to front so the window receives focus.
@@ -666,8 +936,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    private func buildRecentShelvesMenu() -> NSMenu {
-        let submenu = NSMenu()
+    private func buildRecentShelvesMenu(_ submenu: NSMenu) -> NSMenu {
+        submenu.removeAllItems()
 
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -790,6 +1060,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Reuse the existing shelf store and presentation; no second file database.
+    @discardableResult
+    func createIslandShelf(_ urls: [URL], reuse: Bool = false) -> Bool {
+        let valid = urls.filter { $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) }
+        guard urls.isEmpty || !valid.isEmpty else { return false }
+        let recent = manager.shelves.reversed().map(\.id)
+        let visible = recent.filter { panels[$0]?.isVisible == true }
+        let key = visible.filter { panels[$0]?.isKeyWindow == true }
+        let target = IslandShelfRoute.choose(reuse: reuse && !urls.isEmpty, visible: key + visible, recent: recent, clipboard: manager.clipboardShelfID, busy: Set(ShelfToolRouter.activeShelves))
+        let id = target ?? manager.createShelf()
+        for url in valid { _ = manager.addFile(url: url, to: id) }
+        openPanel(for: id, nearCursor: false)
+        return true
+    }
+
+    func openIslandClipboard() { openClipboardShelf() }
+
     @objc private func newShelfAction() {
         let shelfID = manager.createShelf()
         openPanel(for: shelfID, nearCursor: false)
@@ -799,6 +1086,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         manager.collectClipboard(NSPasteboard.general)
         clipboardChangeCount = NSPasteboard.general.changeCount
         openClipboardShelf()
+    }
+
+    func presentScreenshot(_ url: URL, destination: String) {
+        let id: UUID
+        if destination == "Dedicated screenshot shelf" {
+            if let saved = ShelfScreenshots.shared.dedicatedShelf, manager.shelf(id: saved) != nil { id = saved }
+            else { id = manager.createShelf(); manager.renameShelf(id: id, to: "Screenshots"); ShelfScreenshots.shared.rememberShelf(id) }
+        } else if destination == "Existing shelf" {
+            id = activeOrNewShelfID()
+        } else { id = manager.createShelf() }
+        _ = manager.addFile(url: url, to: id)
+        openPanel(for: id, nearCursor: false)
     }
 
     @objc private func captureScreenTextAction() { captureScreenText() }
@@ -823,6 +1122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     clipboardChangeCount = pb.changeCount
                 }
                 openPanel(for: clipboardID, nearCursor: true)
+                NotchIsland.shared.notifyWorkflow("Screen text captured", detail: "Added to Clipboard Shelf")
                 if let notice = text.notice { showConversionFailureToast(message: notice) }
                 else { showConversionFailureToast(message: "OCR text saved to Clipboard Shelf") }
             } catch let error as OCRError {
@@ -857,8 +1157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // signal to keep that shelf around regardless of cleanup actions, and
         // matches the auto-expiry behavior (which also skips pinned shelves).
         for shelf in manager.shelves where !shelf.pinned && !ShelfToolRouter.activeShelves.contains(shelf.id) {
-            panels[shelf.id]?.orderOut(nil)
-            panels.removeValue(forKey: shelf.id)
+            discardShelfPanel(shelf.id)
             manager.removeShelf(id: shelf.id)
             ephemeralShelfIDs.remove(shelf.id)
         }
@@ -870,7 +1169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Shake
 
     private func handleShake() {
-        guard !manager.isDragging, !DragInitiatorView.hasActiveDrag else { return }
+        guard !manager.isDragging, !DragInitiatorView.hasActiveDrag, !NotchIsland.shared.claimsDropLocation(NSEvent.mouseLocation), !ShelfStandaloneNotchDrop.shared.claims(NSEvent.mouseLocation) else { return }
         // Ignore further shakes while a shake-created shelf is still pending.
         // Otherwise rapid shakes pile up panels and only the latest one's
         // release watcher survives, leaving earlier empties on screen.
@@ -901,7 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                    let panel = self.panels[shelfID], panel.isVisible {
                     panel.orderOut(nil)
                     self.manager.removeShelf(id: shelfID)
-                    self.panels.removeValue(forKey: shelfID)
+                    self.discardShelfPanel(shelfID)
                     self.ephemeralShelfIDs.remove(shelfID)
                 }
                 self.pendingShelfID = nil
@@ -926,12 +1225,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func reconcileEmptyEphemeralShelves(_ shelves: [Shelf]) {
         let existingIDs = Set(shelves.map { $0.id })
 
+        // Remove closed merged shelf panels on the next runloop (Published emits before assignment).
+        let removed = Set(panels.keys).subtracting(existingIDs)
+        if !removed.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for id in removed where self.manager.shelf(id: id) == nil {
+                    self.cancelPark(id)
+                    self.discardShelfPanel(id)
+                }
+            }
+        }
         // Drop tracking for shelves that no longer exist.
         ephemeralShelfIDs.formIntersection(existingIDs)
         dockedShelfIDs.formIntersection(existingIDs)
         preDockFrames = preDockFrames.filter { existingIDs.contains($0.key) }
         // A populated shelf stays open until explicitly dismissed.
         expandedShelfIDs.formIntersection(existingIDs)
+        expandedContentMetrics = expandedContentMetrics.filter { existingIDs.contains($0.key) }
+        deferredShelfResizeIDs.formIntersection(existingIDs)
+        shelfModeResizeCompletions = shelfModeResizeCompletions.filter { existingIDs.contains($0.key) }
         dockedFrames = dockedFrames.filter { existingIDs.contains($0.key) }
         ShelfToolRouter.activeShelves.formIntersection(existingIDs)
     }
@@ -945,10 +1258,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Panel management
 
+    func convertShelfItems(_ items: [ShelfItem], shelfID: UUID, target: ConversionTarget) {
+        for item in items {
+            guard let url = item.fileURL, conversionService.progress[item.id] == nil else { continue }
+            conversionService.enqueue(sourceItemID: item.id, shelfID: shelfID, source: url, target: target)
+        }
+    }
+    func revealMergedShelves(_ ids: [UUID]) {
+        for id in ids where manager.shelf(id: id) != nil { openPanel(for: id, nearCursor: false) }
+    }
+    func mergeShelves(_ sources: [UUID], into destination: UUID) {
+        guard conversionService.progress.isEmpty, ocrService.progress.isEmpty else {
+            ShelfDataLocation.alert("Merge Shelves", "Wait for file processing to finish."); return
+        }
+        if manager.mergeShelves(sources, into: destination) > 0 { openPanel(for: destination, nearCursor: false) }
+        else { ShelfDataLocation.alert("Merge Shelves", "No unique items could be moved. Duplicates and busy shelves are left unchanged.") }
+    }
+    // Option-drag a shelf handle onto another shelf to merge; plain dragging only moves the window.
+    func mergeDraggedShelf(window: NSWindow, point: NSPoint) -> Bool {
+        guard let source = panels.first(where: { $0.value === window })?.key else { return false }
+        let candidates = panels.filter { $0.key != source && $0.value.isVisible && $0.value.frame.contains(point) }
+        guard candidates.count == 1, let target = candidates.first?.key,
+              manager.mergeTargets(excluding: target).contains(where: { $0.id == source }) else { return false }
+        mergeShelves([source], into: target)
+        return true
+    }
     private func openPanel(for shelfID: UUID, nearCursor: Bool) {
+        defer { reconcileMissingFileSweepTimer() }
         // Drop any items whose files have disappeared since we last looked,
         // so a freshly-opened panel never shows ghost entries.
         manager.scheduleMissingFileSweep()
+        manager.restoreThumbnails(in: shelfID)
 
         let panel: FloatingPanel<ShelfContainerView>
         if let existing = panels[shelfID] {
@@ -963,6 +1303,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if ShelfToolRouter.activeShelves.contains(shelfID) {
             panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        if shelfModeResizeCompletions[shelfID] != nil {
+            // A request to show the same shelf must not interrupt its morph.
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
             return
         }
         if nearCursor {
@@ -982,23 +1328,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               manager.shelf(id: shelfID)?.pinned != true,
               !manager.items(of: shelfID).isEmpty else { return }
         // Keep the shelf model; discard only the window so reopening starts clean.
-        panel.orderOut(nil)
-        panels.removeValue(forKey: shelfID)
+        discardShelfPanel(shelfID)
         dockedShelfIDs.remove(shelfID)
         dockedFrames.removeValue(forKey: shelfID)
         preDockFrames.removeValue(forKey: shelfID)
         expandedShelfIDs.remove(shelfID)
+        expandedContentMetrics.removeValue(forKey: shelfID)
+        shelfModeResizeCompletions.removeValue(forKey: shelfID)
+        deferredShelfResizeIDs.remove(shelfID)
         if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
     }
 
     private func hidePanel(for shelfID: UUID) {
         cancelPark(shelfID)
         panels[shelfID]?.orderOut(nil)
+        manager.suspendPreviewDemand(in: shelfID)
+        reconcileMissingFileSweepTimer()
+        scheduleResourceRecovery()
+        // A dismissed shelf needs its model, not a live blur/hosting window.
+        // Leave active tools and attached sheets intact. Reopen in compact mode.
+        if let panel = panels[shelfID], !ShelfToolRouter.activeShelves.contains(shelfID), panel.attachedSheet == nil {
+            discardShelfPanel(shelfID)
+            expandedShelfIDs.remove(shelfID)
+            expandedContentMetrics.removeValue(forKey: shelfID)
+            shelfModeResizeCompletions.removeValue(forKey: shelfID)
+            deferredShelfResizeIDs.remove(shelfID)
+            dockedShelfIDs.remove(shelfID)
+            dockedFrames.removeValue(forKey: shelfID)
+            preDockFrames.removeValue(forKey: shelfID)
+            if dockedShelfIDs.isEmpty { removeWindowMoveObserver() }
+        }
         // Empty shelves are invisible in Recent Shelves, so dismissing them
         // would otherwise leave a zombie behind. Tear them down completely
         // when the user clicks X on an empty shelf.
-        if manager.items(of: shelfID).isEmpty, shelfID != manager.clipboardShelfID {
-            panels.removeValue(forKey: shelfID)
+        if manager.items(of: shelfID).isEmpty, shelfID != manager.clipboardShelfID, manager.shelf(id: shelfID)?.pinned != true {
+            discardShelfPanel(shelfID)
             ephemeralShelfIDs.remove(shelfID)
             manager.removeShelf(id: shelfID)
         }
@@ -1007,7 +1371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func makePanel(for shelfID: UUID) -> FloatingPanel<ShelfContainerView> {
         let rect = NSRect(origin: .zero, size: collapsedSize)
         let isEphemeral = ephemeralShelfIDs.contains(shelfID)
-        return FloatingPanel(contentRect: rect) { [weak self, manager, conversionService, ocrService] in
+        let panel = FloatingPanel(contentRect: rect) { [weak self, manager, conversionService, ocrService] in
             ShelfContainerView(
                 manager: manager,
                 conversionService: conversionService,
@@ -1017,6 +1381,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 onClose: { self?.hidePanel(for: shelfID) },
                 onIdleHideDocked: { self?.hideIdleDockedPanel(for: shelfID) },
                 onResize: { expanded in self?.setPanelExpanded(shelfID, expanded: expanded) },
+                onModeResize: { expanded, completion in
+                    guard let self else { completion(); return }
+                    self.setPanelExpanded(shelfID, expanded: expanded, completion: completion)
+                },
+                onExpandedMetrics: { metrics in
+                    guard let self, self.expandedShelfIDs.contains(shelfID), self.expandedContentMetrics[shelfID] != metrics else { return }
+                    let previousSize = self.expandedSize(for: shelfID)
+                    self.expandedContentMetrics[shelfID] = metrics
+                    if self.expandedSize(for: shelfID) != previousSize {
+                        self.setPanelExpanded(shelfID, expanded: true)
+                    }
+                },
                 onDockChanged: { docked in self?.setPanelDocked(shelfID, docked: docked) },
                 sizeForShelf: { expanded in
                     guard let self else { return .zero }
@@ -1024,15 +1400,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             )
         }
+        // Native order-in animation competes with the app's own frame motion.
+        panel.animationBehavior = .none
+        panel.liveResizeDelegate.minimumSize = { [weak self] in
+            guard let self, self.expandedShelfIDs.contains(shelfID), !self.dockedShelfIDs.contains(shelfID),
+                  !ShelfToolRouter.activeShelves.contains(shelfID) else { return nil }
+            return CGSize(width: 340, height: ShelfExpandedGeometry.minimumManualHeight)
+        }
+        panel.delegate = panel.liveResizeDelegate
+        return panel
     }
 
-    private func setPanelExpanded(_ shelfID: UUID, expanded: Bool) {
-        if expanded { expandedShelfIDs.insert(shelfID) } else { expandedShelfIDs.remove(shelfID) }
-        guard !ShelfToolRouter.activeShelves.contains(shelfID), !dockedShelfIDs.contains(shelfID), let panel = panels[shelfID] else { return }
+    private func finishShelfModeResize(_ shelfID: UUID) {
+        // Remove before invoking: completion may start a queued opposite mode.
+        let completion = shelfModeResizeCompletions.removeValue(forKey: shelfID)
+        completion?()
+    }
 
-        guard !panel.inLiveResize else { return }
+    private func setPanelExpanded(_ shelfID: UUID, expanded: Bool, completion: (() -> Void)? = nil) {
+        if let completion {
+            shelfModeResizeCompletions[shelfID] = completion
+            // Explicit user interaction takes priority over an automatic park
+            // that has not begun. An in-flight park is still allowed to finish.
+            cancelPark(shelfID)
+        }
+        if expanded { expandedShelfIDs.insert(shelfID) }
+        else { expandedShelfIDs.remove(shelfID); expandedContentMetrics.removeValue(forKey: shelfID) }
+        guard !ShelfToolRouter.activeShelves.contains(shelfID), !dockedShelfIDs.contains(shelfID), let panel = panels[shelfID] else {
+            finishShelfModeResize(shelfID)
+            return
+        }
+        // Never start competing AppKit frame animations. Keep the latest
+        // logical mode/metrics and apply them after the active animation.
+        if animatedPanelMoves[ObjectIdentifier(panel)] != nil {
+            deferredShelfResizeIDs.insert(shelfID)
+            return
+        }
+        guard !panel.inLiveResize else {
+            finishShelfModeResize(shelfID)
+            return
+        }
         let newSize = expanded ? expandedSize(for: shelfID) : collapsedSize
-        guard abs(panel.frame.width - newSize.width) > 1 || abs(panel.frame.height - newSize.height) > 1 else { return }
+        guard abs(panel.frame.width - newSize.width) > 1 || abs(panel.frame.height - newSize.height) > 1 else {
+            finishShelfModeResize(shelfID)
+            return
+        }
         let shouldRepark = parkJobs[shelfID] != nil
         if shouldRepark { cancelPark(shelfID) }
 
@@ -1052,9 +1464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let newFrame = NSRect(x: originX, y: originY,
                               width: newSize.width, height: newSize.height)
 
-        if abs(panel.frame.width - newFrame.width) > 1 || abs(panel.frame.height - newFrame.height) > 1 {
-            animate(panel: panel, to: newFrame)
-        }
+        animate(panel: panel, to: newFrame)
         if shouldRepark { schedulePark(shelfID, delay: 520_000_000) }
     }
 
@@ -1156,13 +1566,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try await Task.sleep(nanoseconds: delay)
                 // Let the drag finish before moving its destination.
                 for _ in 0..<40 {
-                    if !self.manager.isDragging && !DragInitiatorView.hasActiveDrag && NSEvent.pressedMouseButtons == 0 { break }
+                    if !self.manager.isDragging && !DragInitiatorView.hasActiveDrag && NSEvent.pressedMouseButtons == 0,
+                       let panel = self.panels[id], self.animatedPanelMoves[ObjectIdentifier(panel)] == nil { break }
                     try await Task.sleep(nanoseconds: 50_000_000)
                 }
                 guard !Task.isCancelled, !self.manager.isDragging,
                       !DragInitiatorView.hasActiveDrag, NSEvent.pressedMouseButtons == 0,
                       UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
                       let panel = self.panels[id], panel.isVisible, !panel.inLiveResize,
+                      self.animatedPanelMoves[ObjectIdentifier(panel)] == nil,
                       !self.dockedShelfIDs.contains(id), !ShelfToolRouter.activeShelves.contains(id),
                       !self.manager.items(of: id).isEmpty else { return }
                 let screen = panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? panel.frame
@@ -1175,30 +1587,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let target = position.origin(for: panel.frame.size, in: screen, avoiding: occupied)
                 let distance = hypot(target.x - start.x, target.y - start.y)
                 guard distance > 1 else { return }
-                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    panel.setFrameOrigin(target)
-                    return
-                }
-                // Animate only the origin, never rebuild the shelf or resize its
-                // content on every frame. Time-based interpolation avoids jumps
-                // when a frame is delayed. User input can interrupt the glide.
-                let duration = min(0.85, max(0.35, Double(distance) / 1450 + 0.20))
-                let began = ProcessInfo.processInfo.systemUptime
-                while true {
-                    try Task.checkCancellation()
-                    guard panel.isVisible, self.panels[id] === panel, !panel.inLiveResize,
-                          !self.dockedShelfIDs.contains(id), !ShelfToolRouter.activeShelves.contains(id),
-                          !self.manager.isDragging, !DragInitiatorView.hasActiveDrag,
-                          NSEvent.pressedMouseButtons == 0,
-                          UserDefaults.standard.bool(forKey: "shelf.autoParkTopRight"),
-                          !self.manager.items(of: id).isEmpty else { return }
-                    let elapsed = ProcessInfo.processInfo.systemUptime - began
-                    let t = ShelfScreenPosition.progress(elapsed / duration)
-                    panel.setFrameOrigin(NSPoint(x: start.x + (target.x - start.x) * t,
-                                                 y: start.y + (target.y - start.y) * t))
-                    if elapsed >= duration { break }
-                    try await Task.sleep(nanoseconds: 16_666_667)
-                }
+                // Keep auto-park on the same AppKit animation path as resizing.
+                // No independent 60 Hz task mutates the window frame during a glide.
+                let frame = NSRect(origin: target, size: panel.frame.size)
+                let duration = min(0.55, max(0.26, Double(distance) / 1800 + 0.16))
+                self.animate(panel: panel, to: frame, duration: duration)
             } catch { /* Cancelled by a new resize, user action or shutdown. */ }
         }
     }
@@ -1206,6 +1599,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Close on outside click
 
     private func installOutsideClickWatcher() {
+        guard UserDefaults.standard.bool(forKey: "shelf.closeOnOutsideClick") else {
+            if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
+            outsideClickMonitor = nil
+            return
+        }
         guard outsideClickMonitor == nil else { return }
         // Global monitor only fires for clicks NOT in our app, so clicks on
         // the panels themselves (and on our menu bar item) don't trigger
@@ -1238,20 +1636,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func animate(panel: NSPanel, to frame: NSRect) {
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.setFrame(frame, display: true)
+    private func animate(panel: NSPanel, to frame: NSRect, duration: TimeInterval = ActionPanelResizePolicy.morphDuration) {
+        guard panel.frame != frame else {
+            if let shelfID = panels.first(where: { $0.value === panel })?.key,
+               animatedPanelMoves[ObjectIdentifier(panel)] == nil {
+                finishShelfModeResize(shelfID)
+            }
             return
         }
-        suppressMoveCheck = true
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.45
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.9, 0.3, 1.0)
-            ctx.allowsImplicitAnimation = true
-            panel.animator().setFrame(frame, display: true)
-        }, completionHandler: { [weak self] in
-            self?.suppressMoveCheck = false
-        })
+        let key = ObjectIdentifier(panel), token = UUID()
+        animatedPanelMoves[key] = token
+        ShelfFrameAnimator.animate(panel, to: frame, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, duration: duration) { [weak self] in
+            guard let self, self.animatedPanelMoves[key] == token else { return }
+            self.animatedPanelMoves.removeValue(forKey: key)
+            guard let shelfID = self.panels.first(where: { $0.value === panel })?.key else { return }
+            if self.deferredShelfResizeIDs.remove(shelfID) != nil {
+                // Keep the mode completion pending until the final size, not
+                // just the first animation, has been reached.
+                self.setPanelExpanded(shelfID, expanded: self.expandedShelfIDs.contains(shelfID))
+            } else {
+                self.finishShelfModeResize(shelfID)
+            }
+        }
     }
 
     // MARK: - Docked drag-off detection
@@ -1276,7 +1682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDockedPanelMoved(_ window: NSPanel) {
-        if suppressMoveCheck { return }
+        if animatedPanelMoves[ObjectIdentifier(window)] != nil { return }
         guard let (shelfID, _) = panels.first(where: { $0.value === window }) else { return }
         guard dockedShelfIDs.contains(shelfID) else { return }
         guard let anchored = dockedFrames[shelfID] else { return }
@@ -1449,6 +1855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.toastPanel?.orderOut(nil)
+                self?.toastPanel = nil
+                self?.toastHideTimer = nil
             }
         }
     }
@@ -1486,9 +1894,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Quit
 
     func applicationWillTerminate(_ notification: Notification) {
+        resourceRecoveryTask?.cancel(); resourceRecoveryTask = nil
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .shelfToolLifecycleChanged, object: nil)
+        memoryPressureSource?.cancel(); memoryPressureSource = nil
+        ShelfScreenshots.shared.cancel()
+        NotchIsland.shared.hide()
+        ShelfStandaloneNotchDrop.shared.hide()
         KeyboardCleaningController.shared.stop()
         folderMonitor.stop()
+        shakeDetector.stop()
+        toastHideTimer?.invalidate(); toastHideTimer = nil
+        setKeepAwake(false)
+        if let observer = windowMoveObserver { NotificationCenter.default.removeObserver(observer); windowMoveObserver = nil }
         for id in Array(parkJobs.keys) { cancelPark(id) }
+        ShelfScreenshotHotKeys.shared.stop()
         if let monitor = shortcutGlobalMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = shortcutLocalMonitor { NSEvent.removeMonitor(monitor) }
         if let monitor = pasteMonitor { NSEvent.removeMonitor(monitor) }
@@ -1496,12 +1916,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         missingFileSweepTimer?.invalidate()
         expiryTimer?.invalidate()
         clipboardTimer?.invalidate()
+        if let observer = clipboardPreferencesObserver { NotificationCenter.default.removeObserver(observer) }
+        clipboardPreferencesObserver = nil
+        disarmShakeReleaseWatcher()
         manager.flushStore()
         conversionService.cancelAll()
         ocrService.cancelAll()
     }
 
     private func installShelfShortcuts() {
+        ShelfScreenshotHotKeys.shared.onProductivityShortcut = { [weak self] shortcut in
+            switch shortcut {
+            case .commandBar: self?.openCommandBar()
+            case .clipboardHistory: self?.openClipboardHistory()
+            default: break
+            }
+        }
+        ShelfScreenshotHotKeys.shared.start()
         shortcutGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             Task { @MainActor in _ = self?.handleShelfShortcut(event) }
         }
@@ -1511,19 +1942,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleShelfShortcut(_ event: NSEvent) -> Bool {
-        guard !ShelfShortcut.recording, let shortcut = ShelfShortcut.allCases.first(where: { $0.matches(event) }) else { return false }
+        guard !ShelfShortcut.recording, let shortcut = ShelfShortcut.allCases.first(where: { !$0.isRegisteredHotKey && $0.matches(event) }) else { return false }
         if !event.isARepeat {
             switch shortcut {
+            case .screenshotScreen: ShelfScreenshots.shared.capture(.screen)
+            case .screenshotWindow: ShelfScreenshots.shared.capture(.window)
+            case .screenshotArea: ShelfScreenshots.shared.capture(.area)
+            case .commandBar: openCommandBar()
+            case .clipboardHistory: openClipboardHistory()
             case .new: newShelfAction()
             case .clipboard: newShelfFromClipboardAction()
             case .capture: captureScreenTextAction()
             case .keyboardCleaning: openKeyboardCleaning()
+            case .islandTimer: NotchIsland.shared.showTimerSetup()
             case .recordingControls:
                 if #available(macOS 15.0, *) { ShelfScreenRecorder.shared.openLauncher() }
             case .stopRecording:
-                if #available(macOS 15.0, *) { Task { await ShelfScreenRecorder.shared.stop() } }
+                if #available(macOS 15.0, *) { Task { await ShelfScreenRecorder.existing?.stop() } }
             case .pauseRecording:
-                if #available(macOS 15.0, *) { ShelfScreenRecorder.shared.togglePause() }
+                if #available(macOS 15.0, *) { ShelfScreenRecorder.existing?.togglePause() }
             }
         }
         return true
@@ -1534,26 +1971,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func installPasteShortcut() {
         pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            guard let (shelfID, _) = self.panels.first(where: { $0.value.isKeyWindow }) else {
+            guard let (shelfID, _) = self.panels.first(where: { $0.value === (event.window ?? NSApp.keyWindow) }) else {
                 return event
             }
             if ShelfToolRouter.activeShelves.contains(shelfID) {
-                let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                if event.keyCode == 53 || (modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if (event.keyCode == 53 && modifiers.isEmpty) || (modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
                     NotificationCenter.default.post(name: .shelfToolBackRequested, object: shelfID)
                     return nil
                 }
                 // Do not steal Cmd-A/C/V/Z from an action panel's text fields.
                 return event
             }
-            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
-                return event
+            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if self.expandedShelfIDs.contains(shelfID), event.keyCode == 53, modifiers.isEmpty {
+                self.manager.deselectAllRequested.send(shelfID)
+                return nil
             }
-            switch event.charactersIgnoringModifiers {
+            if self.expandedShelfIDs.contains(shelfID), modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "a" {
+                self.manager.deselectAllRequested.send(shelfID)
+                return nil
+            }
+            guard modifiers == .command else { return event }
+            switch event.charactersIgnoringModifiers?.lowercased() {
             case "v":
                 let added = self.manager.addFromClipboard(to: shelfID)
                 return added > 0 ? nil : event
             case "a":
+                guard self.expandedShelfIDs.contains(shelfID) else { return event }
                 // Forward to the expanded view via Combine; it owns the
                 // selection state and decides what "all" means in the
                 // current view (shelf root vs folder browse).

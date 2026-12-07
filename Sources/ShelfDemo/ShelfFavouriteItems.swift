@@ -20,12 +20,16 @@ import CryptoKit
     }
     static var enabled: Bool { UserDefaults.standard.bool(forKey: "favouriteItems.enabled") }
     static var showInMenuBar: Bool { UserDefaults.standard.object(forKey: "favouriteItems.menuBar") == nil || UserDefaults.standard.bool(forKey: "favouriteItems.menuBar") }
-    private static var store: URL { ShelfDataLocation.root.appendingPathComponent("favourite-items.json") }
-    private static func load() throws -> [Entry] {
-        guard FileManager.default.fileExists(atPath: store.path) else { return [] }
-        return try JSONDecoder().decode([Entry].self, from: Data(contentsOf: store))
+    private static var store: ShelfProtectedStore {
+        ShelfDatabaseCrypto.store(at: ShelfDataLocation.root.appendingPathComponent("favourite-items.json"), domain: .favourites)
     }
-    private static func save(_ entries: [Entry]) throws { try JSONEncoder().encode(entries).write(to: store, options: .atomic) }
+    private static func decode(_ data: Data) throws -> [Entry] { try JSONDecoder().decode([Entry].self, from: data) }
+    static func prepareProtection() throws { _ = try store.read(decode: decode) }
+    private static func load() throws -> [Entry] { try store.read(decode: decode) ?? [] }
+    private static func save(_ entries: [Entry]) throws {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        try store.write(encoder.encode(entries))
+    }
     private static func key(_ item: ShelfItem) -> String {
         if item.type == .text, let text = item.textContent { return "text:" + SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
         return "file:" + (item.fileURL?.standardizedFileURL.path ?? item.id.uuidString)
@@ -104,10 +108,10 @@ struct ShelfFavouriteSettings: View {
     @AppStorage("favouriteItems.menuBar") private var menuBar = true
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack { Text("Enable Favourite Items"); Spacer(); Toggle("Enable Favourite Items", isOn: $enabled).labelsHidden().toggleStyle(.switch); ShelfSettingsInfo(message: "Right-click a shelf item to add it. Disabling this feature keeps your saved favourites.") }
+            HStack { Text("Enable Favourite Items"); ShelfSettingsInfo(message: "Right-click a shelf item to add it. Disabling this feature keeps your saved favourites and locations."); Spacer(); Toggle("Enable Favourite Items", isOn: $enabled).labelsHidden().toggleStyle(ShelfNativeSwitchStyle()) }
             if enabled {
                 Divider()
-                HStack { Text("Show Favourites in menu bar"); Spacer(); Toggle("Show Favourites in menu bar", isOn: $menuBar).labelsHidden().toggleStyle(.switch) }
+                HStack { Text("Show Favourites in menu bar"); Spacer(); Toggle("Show Favourites in menu bar", isOn: $menuBar).labelsHidden().toggleStyle(ShelfNativeSwitchStyle()) }
             }
         }
     }

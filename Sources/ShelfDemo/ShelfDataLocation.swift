@@ -45,6 +45,15 @@ enum ShelfDataLocation {
             alert("DropShelf data is unavailable", "Reconnect the drive or restore access to \(source.path). No data was changed.\n\(error.localizedDescription)")
             return false
         }
+        do {
+            try ShelfStore.prepareProtection(at: source)
+            try ShelfFavouriteItems.prepareProtection()
+        } catch {
+            // Do not launch an empty, writable shelf when the encryption key or
+            // legacy data is unavailable. The original files are preserved.
+            alert("DropShelf private data is unavailable", error.localizedDescription + "\nNo unreadable database was replaced. Keep the original Keychain entries and reopen DropShelf after resolving the issue.")
+            return false
+        }
         guard let pendingParent else { return true }
         cancel() // one attempt; do not loop on a disconnected drive
         do {

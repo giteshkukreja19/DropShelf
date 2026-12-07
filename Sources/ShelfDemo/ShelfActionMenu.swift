@@ -114,7 +114,7 @@ private final class ShelfActionTargets: NSObject {
 
     @objc func copyToCloud(_ sender: NSMenuItem) {
         guard let provider = sender.representedObject as? String else { return }
-        CloudSharing.shared.copy(items: items, provider: provider)
+        CloudSharing.shared.copy(items: items, provider: provider, shelfID: shelfID)
     }
 
     @objc func addFromClipboard() {
@@ -174,6 +174,25 @@ private final class ShelfActionTargets: NSObject {
         manager.clear(shelfID: shelfID)
     }
 
+    @objc func mergeFrom(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let source = UUID(uuidString: raw) else { return }
+        (NSApp.delegate as? AppDelegate)?.mergeShelves([source], into: shelfID)
+    }
+    @objc func mergeAllShelves() {
+        let sources = manager.mergeTargets(excluding: shelfID).map(\.id)
+        (NSApp.delegate as? AppDelegate)?.mergeShelves(sources, into: shelfID)
+    }
+    @objc func convertVideo(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? ConversionTarget else { return }
+        (NSApp.delegate as? AppDelegate)?.convertShelfItems(items, shelfID: shelfID, target: target)
+    }
+    @objc func editVideo() { videoEditor(captions: false) }
+    @objc func addCaptions() { videoEditor(captions: true) }
+    private func videoEditor(captions: Bool) {
+        guard let first = items.first else { return }
+        let target = ShelfItemActions(item: first, selectedItems: items, shelfID: shelfID, manager: manager, conversionService: nil, ocrService: nil)
+        if captions { target.addCaptions() } else { target.trimVideo() }
+    }
     @objc func undo() {
         manager.performUndo()
     }
@@ -308,6 +327,9 @@ private final class ShelfActionTargets: NSObject {
         }
     }
 
+    @objc func extractArchive() { ShelfArchivePanel.open(items: items, manager: manager, shelfID: shelfID, operation: .extract) }
+    @objc func convertArchive() { ShelfArchivePanel.open(items: items, manager: manager, shelfID: shelfID, operation: .convert) }
+
     @objc func createZipArchive() { ShelfArchiveAction.run(urls: urls) }
 
     @objc func copyPath() {
@@ -319,35 +341,11 @@ private final class ShelfActionTargets: NSObject {
         pb.writeObjects([joined as NSString])
     }
 
+    @objc func cleanApplication() {
+        ShelfCleanupPanel.open(items: items, manager: manager, shelfID: shelfID, cleanApp: true)
+    }
     @objc func moveAllToTrash() {
-        let items = self.items
-        var urlToItem: [String: ShelfItem] = [:]
-        var urls: [URL] = []
-        for item in items {
-            guard let url = item.fileURL,
-                  FileManager.default.fileExists(atPath: url.path) else { continue }
-            urlToItem[url.standardizedFileURL.path] = item
-            urls.append(url)
-        }
-        guard !urls.isEmpty else { return }
-
-        let mgr = manager
-        let shelfRef = shelfID
-        NSWorkspace.shared.recycle(urls) { trashed, _ in
-            Task { @MainActor in
-                let trashedItems = trashed.keys.compactMap {
-                    urlToItem[$0.standardizedFileURL.path]
-                }
-                mgr.captureTrashUndo(
-                    items: trashedItems,
-                    trashedURLs: trashed,
-                    in: shelfRef
-                )
-                for item in trashedItems {
-                    mgr.removeItem(id: item.id, from: shelfRef)
-                }
-            }
-        }
+        ShelfCleanupPanel.open(items: items, manager: manager, shelfID: shelfID, cleanApp: false)
     }
 
     static func promptShelfName(current: String) -> String? {
@@ -452,9 +450,9 @@ enum ShelfActionMenuBuilder {
             action: #selector(ShelfActionTargets.email), target: targets, enabled: !items.isEmpty))
         sharing.addItem(makeItem(title: "WhatsApp…", symbol: "message",
             action: #selector(ShelfActionTargets.whatsApp), target: targets, enabled: !items.isEmpty))
-        sharing.addItem(CloudSharing.menu(target: targets, action: #selector(ShelfActionTargets.copyToCloud), enabled: hasFiles))
         more.submenu = sharing
         menu.addItem(more)
+        CloudSharing.addActions(to: menu, target: targets, action: #selector(ShelfActionTargets.copyToCloud), enabled: hasFiles)
 
         menu.addItem(.separator())
 
@@ -481,6 +479,9 @@ enum ShelfActionMenuBuilder {
 
         menu.addItem(ShelfFavouriteMenu.make(title: "Copy to…", symbol: "folder", target: targets, selector: #selector(ShelfActionTargets.copyToFavourite(_:)), direct: #selector(ShelfActionTargets.copyToFolder), enabled: hasFiles))
         menu.addItem(ShelfFavouriteMenu.make(title: "Move to…", symbol: "folder.badge.arrow.forward", target: targets, selector: #selector(ShelfActionTargets.moveToFavourite(_:)), direct: #selector(ShelfActionTargets.moveToFolder), enabled: hasFiles))
+        if ShelfCleanupPanel.canClean(items) {
+            menu.addItem(makeItem(title: "Clean Application…", symbol: "app.badge.checkmark", action: #selector(ShelfActionTargets.cleanApplication), target: targets, enabled: true))
+        }
         let allActions = NSMenuItem(title: L("All Actions"), action: nil, keyEquivalent: "")
         allActions.image = symbol("ellipsis.circle")
         allActions.submenu = makeAllActionsMenu(targets: targets, hasFiles: hasFiles)
@@ -519,6 +520,18 @@ enum ShelfActionMenuBuilder {
         shelfOptions.addItem(sort)
         shelfOptions.addItem(makeItem(title: "Dock to Edge", symbol: "rectangle.righthalf.inset.filled", action: #selector(ShelfActionTargets.dockShelf), target: targets, enabled: true))
         shelfOptions.addItem(identity)
+        let sources = manager.mergeTargets(excluding: shelfID)
+        if !sources.isEmpty {
+            let entry = NSMenuItem(title: "Merge Shelves", action: nil, keyEquivalent: "")
+            entry.image = symbol("square.on.square")
+            let sub = NSMenu()
+            for source in sources {
+                let row = makeItem(title: "\(source.name ?? "Shelf") · \(source.items.count) items", symbol: "tray", action: #selector(ShelfActionTargets.mergeFrom(_:)), target: targets, enabled: true)
+                row.representedObject = source.id.uuidString; sub.addItem(row)
+            }
+            if sources.count > 1 { sub.addItem(.separator()); sub.addItem(makeItem(title: "Merge All into This Shelf", symbol: "square.stack", action: #selector(ShelfActionTargets.mergeAllShelves), target: targets, enabled: true)) }
+            entry.submenu = sub; shelfOptions.addItem(entry)
+        }
         let shelfEntry = NSMenuItem(title: "Shelf", action: nil, keyEquivalent: "")
         shelfEntry.image = symbol("slider.horizontal.3")
         shelfEntry.submenu = shelfOptions
@@ -549,6 +562,7 @@ enum ShelfActionMenuBuilder {
             enabled: !items.isEmpty
         ))
 
+        SmartFileActions.cleanMenuLabels(menu)
         return menu
     }
 
@@ -663,6 +677,24 @@ enum ShelfActionMenuBuilder {
     ) -> NSMenu {
         let menu = NSMenu()
         SmartFileActions.append(to: menu, items: targets.items, target: targets, selector: #selector(ShelfActionTargets.smartAction(_:)))
+        let videoURLs = targets.items.compactMap(\.fileURL)
+        if #available(macOS 15.0, *), videoURLs.count == targets.items.count,
+           videoURLs.contains(where: { ShelfTrimWindow.supports($0) }),
+           videoURLs.allSatisfy({ ShelfTrimWindow.supports($0) || ((try? $0.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) == true) }) {
+            menu.addItem(makeItem(title: "Edit Video…", symbol: "film", action: #selector(ShelfActionTargets.editVideo), target: targets, enabled: true))
+            menu.addItem(makeItem(title: "Add Captions…", symbol: "captions.bubble", action: #selector(ShelfActionTargets.addCaptions), target: targets, enabled: true))
+        }
+        if !videoURLs.isEmpty, videoURLs.count == targets.items.count,
+           videoURLs.allSatisfy({ UTType(filenameExtension: $0.pathExtension)?.conforms(to: .movie) == true }),
+           let conversion = ConversionMenu.makeSubmenu(items: targets.items, target: targets, action: #selector(ShelfActionTargets.convertVideo(_:))) {
+            let entry = NSMenuItem(title: "Convert Video", action: nil, keyEquivalent: "")
+            entry.image = symbol("arrow.triangle.2.circlepath"); entry.submenu = conversion; menu.addItem(entry)
+        }
+        let archiveInputs = targets.items.compactMap(\.fileURL)
+        if archiveInputs.count == targets.items.count, ShelfArchiveFormat.eligible(archiveInputs) {
+            if ShelfArchiveFormat.canExtract(archiveInputs) { menu.addItem(makeItem(title: "Extract Archive…", symbol: "folder", action: #selector(ShelfActionTargets.extractArchive), target: targets, enabled: true)) }
+            menu.addItem(makeItem(title: "Convert Archive…", symbol: "arrow.triangle.2.circlepath", action: #selector(ShelfActionTargets.convertArchive), target: targets, enabled: true))
+        }
 
         menu.addItem(makeItem(
             title: L("Get Info"),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Create one separate installer preview from the installed signed app. No release changes."""
-import os, plistlib, shutil, subprocess, sys, tempfile
+import os, plistlib, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 def run(*args, **kw):
@@ -10,17 +10,19 @@ def main():
     if sys.platform != 'darwin': raise RuntimeError('macOS required')
     app=Path(sys.argv[1]).resolve()
     with (app/'Contents/Info.plist').open('rb') as f: info=plistlib.load(f)
-    if info.get('CFBundleIdentifier')!='com.boski.dropshelf' or info.get('CFBundleShortVersionString')!='2.2.0': raise RuntimeError('Expected local 2.2.0 app')
+    version=info.get('CFBundleShortVersionString','')
+    if info.get('CFBundleIdentifier')!='com.boski.dropshelf' or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version): raise RuntimeError('Expected a versioned main DropShelf app')
     run('codesign','--verify','--deep','--strict',app)
     out=Path(sys.argv[2]).resolve()
     out.parent.mkdir(parents=True,exist_ok=True)
-    vol='DropShelf 2.2.0'
+    vol='DropShelf '+version
     if (Path('/Volumes')/vol).exists(): raise RuntimeError('Eject the existing installer preview first.')
     with tempfile.TemporaryDirectory(prefix='installer-',dir=out.parent) as tmp:
         work=Path(tmp); rw=work/'layout.dmg'; candidate=work/'final.dmg'; stage=work/'contents'; stage.mkdir()
         run('ditto',app,stage/'DropShelf.app'); (stage/'Applications').symlink_to('/Applications')
         bg=stage/'.background'; bg.mkdir(); shutil.copy2(Path(__file__).with_name('installer-background.png'),bg/'installer.png')
-        run('hdiutil','create','-volname',vol,'-srcfolder',stage,'-format','UDRW','-fs','HFS+','-size','128m',rw)
+        # Let hdiutil size the image from its contents instead of imposing 128 MB.
+        run('hdiutil','create','-volname',vol,'-srcfolder',stage,'-format','UDRW','-fs','HFS+',rw)
         data=plistlib.loads(run('hdiutil','attach','-nobrowse','-plist',rw,stdout=subprocess.PIPE).stdout)
         mounted=[e for e in data['system-entities'] if e.get('mount-point')]
         if len(mounted)!=1:
@@ -30,8 +32,10 @@ def main():
         dev=mounted[0]['dev-entry']; mount=Path(mounted[0]['mount-point'])
         try:
             if mount.name!=vol: raise RuntimeError('Unexpected volume name')
-            run('osascript','-e','''tell application "Finder"
-    tell disk "DropShelf 2.2.0"
+            run('osascript','-e','''on run argv
+    set volumeName to item 1 of argv
+    tell application "Finder"
+    tell disk volumeName
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
@@ -51,7 +55,8 @@ def main():
         delay 2
         close container window
     end tell
-end tell''')
+end tell
+end run''',vol)
             run('sync')
             if not (mount/'.DS_Store').is_file(): raise RuntimeError('Finder did not save its layout')
             run('codesign','--verify','--deep','--strict',mount/'DropShelf.app')

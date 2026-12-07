@@ -9,10 +9,17 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.4"),
     ],
     targets: [
+        .target(name: "ShelfMediaCore", path: "Sources/ShelfMediaCore"),
+        .executableTarget(name: "DropShelfMediaWorker", dependencies: ["ShelfMediaCore"], path: "Sources/DropShelfMediaWorker"),
+        .target(name: "CompositorSelection", path: "Sources/CompositorSelection", publicHeadersPath: "include"),
+        .target(name: "ArchiveBridge", path: "Sources/ArchiveBridge", publicHeadersPath: "include"),
         .executableTarget(
             name: "ShelfDemo",
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle"),
+                "CompositorSelection",
+                "ArchiveBridge",
+                "ShelfMediaCore",
             ],
             path: "Sources/ShelfDemo",
             // The .icns is consumed only by the packaged .app bundle (copied
@@ -25,7 +32,7 @@ let package = Package(
         ),
         .testTarget(
             name: "ShelfDemoTests",
-            dependencies: ["ShelfDemo"],
+            dependencies: ["ShelfDemo", "ShelfMediaCore"],
             path: "Tests/ShelfDemoTests"
         ),
     ]

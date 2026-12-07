@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import UniformTypeIdentifiers
 
 /// Builds the "Convert to ▶" submenu given a shelf-item selection. The
@@ -30,8 +31,10 @@ enum ConversionMenu {
 
         // Video case: every selected file is a readable video container.
         let isAllVideo = utis.allSatisfy(ConversionTarget.isVideoSourceUTI)
-        let allReadable = isAllVideo && urls.allSatisfy { url in
-            AVAssetReadabilityCache.isReadable(url)
+        // Validate each distinct URL once per menu. A process-lifetime cache
+        // retained stale results when a video at the same path was replaced.
+        let allReadable = isAllVideo && Set(urls).allSatisfy { url in
+            AVURLAsset(url: url).isReadable
         }
 
         var options: [ConversionTarget] = imageTargets
@@ -57,22 +60,5 @@ enum ConversionMenu {
         if let values = try? url.resourceValues(forKeys: [.contentTypeKey]),
            let t = values.contentType { return t }
         return UTType(filenameExtension: url.pathExtension)
-    }
-}
-
-// AVURLAsset.isReadable is expensive (opens the file). Cache one lookup per
-// URL string for the lifetime of the menu — context menus rebuild on every
-// open so this cache is effectively per-open.
-import AVFoundation
-
-@MainActor
-private enum AVAssetReadabilityCache {
-    private static var cache: [String: Bool] = [:]
-    static func isReadable(_ url: URL) -> Bool {
-        let key = url.path
-        if let cached = cache[key] { return cached }
-        let result = AVURLAsset(url: url).isReadable
-        cache[key] = result
-        return result
     }
 }

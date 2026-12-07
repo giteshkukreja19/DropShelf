@@ -24,8 +24,10 @@ enum PDFOCR {
     /// Returns `nil` on context-allocation failure (very rare).
     static func renderPageImage(_ page: PDFPage) -> CGImage? {
         let bounds = page.bounds(for: .mediaBox)
-        let pixelWidth = Int(ceil(bounds.width * renderScale))
-        let pixelHeight = Int(ceil(bounds.height * renderScale))
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { return nil }
+        let scale = min(renderScale, 4096 / max(bounds.width, bounds.height))
+        let pixelWidth = Int(ceil(bounds.width * scale))
+        let pixelHeight = Int(ceil(bounds.height * scale))
         guard pixelWidth > 0, pixelHeight > 0 else { return nil }
 
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -43,7 +45,7 @@ enum PDFOCR {
         ctx.setFillColor(NSColor.white.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
-        ctx.scaleBy(x: renderScale, y: renderScale)
+        ctx.scaleBy(x: scale, y: scale)
         page.draw(with: .mediaBox, to: ctx)
         return ctx.makeImage()
     }
@@ -58,7 +60,7 @@ enum PDFOCR {
         guard FileManager.default.fileExists(atPath: source.path) else {
             throw OCRError.sourceMissing
         }
-        guard let pdf = PDFDocument(url: source), pdf.pageCount > 0 else {
+        guard let pdf = PDFDocument(url: source), !pdf.isLocked, pdf.pageCount > 0 else {
             throw OCRError.sourceUnreadable
         }
 
@@ -66,8 +68,13 @@ enum PDFOCR {
         let pageCount = pdf.pageCount
         for i in 0..<pageCount {
             try Task.checkCancellation()
+            if let page = pdf.page(at: i), let native = page.string, !native.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pageTexts.append(native)
+                progress(Double(i + 1) / Double(pageCount))
+                continue
+            }
             guard let page = pdf.page(at: i),
-                  let image = renderPageImage(page) else {
+                  let image = autoreleasepool(invoking: { renderPageImage(page) }) else {
                 pageTexts.append("")
                 progress(Double(i + 1) / Double(pageCount))
                 continue
@@ -75,6 +82,8 @@ enum PDFOCR {
             let lines: [RecognizedLine]
             do {
                 lines = try await OCREngine.recognize(image: image)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw OCRError.recognitionFailed(reason: error.localizedDescription)
             }
@@ -83,7 +92,7 @@ enum PDFOCR {
         }
 
         let joined = joinedPageText(pageTexts)
-        guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard pageTexts.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw OCRError.noTextFound
         }
         return joined
@@ -99,7 +108,7 @@ enum PDFOCR {
         guard FileManager.default.fileExists(atPath: source.path) else {
             throw OCRError.sourceMissing
         }
-        guard let pdf = PDFDocument(url: source), pdf.pageCount > 0 else {
+        guard let pdf = PDFDocument(url: source), !pdf.isLocked, pdf.pageCount > 0 else {
             throw OCRError.sourceUnreadable
         }
 
@@ -130,33 +139,39 @@ enum PDFOCR {
                 throw OCRError.cancelled
             }
             guard let page = pdf.page(at: i),
-                  let pageImage = renderPageImage(page) else {
-                progress(Double(i + 1) / Double(pageCount))
-                continue
+                  let pageImage = autoreleasepool(invoking: { renderPageImage(page) }) else {
+                writeContext.closePDF(); try? FileManager.default.removeItem(at: tempURL)
+                throw OCRError.sourceUnreadable
             }
 
             let pageBounds = page.bounds(for: .mediaBox)
             let lines: [RecognizedLine]
             do {
                 lines = try await OCREngine.recognize(image: pageImage)
+            } catch is CancellationError {
+                writeContext.closePDF()
+                try? FileManager.default.removeItem(at: tempURL)
+                throw OCRError.cancelled
             } catch {
                 writeContext.closePDF()
                 try? FileManager.default.removeItem(at: tempURL)
                 throw OCRError.recognitionFailed(reason: error.localizedDescription)
             }
 
-            try drawSearchablePage(
-                into: writeContext,
-                pageBounds: pageBounds,
-                pageImage: pageImage,
-                lines: lines
-            )
+            do {
+                try Task.checkCancellation()
+                try autoreleasepool { try drawSearchablePage(into: writeContext, pageBounds: pageBounds, pageImage: pageImage, lines: lines) }
+            } catch {
+                writeContext.closePDF(); try? FileManager.default.removeItem(at: tempURL); throw error
+            }
 
             progress(Double(i + 1) / Double(pageCount))
         }
 
         writeContext.closePDF()
 
+        if Task.isCancelled { try? FileManager.default.removeItem(at: tempURL); throw OCRError.cancelled }
+        guard PDFDocument(url: tempURL)?.pageCount == pageCount else { try? FileManager.default.removeItem(at: tempURL); throw OCRError.sourceUnreadable }
         do {
             try FileManager.default.moveItem(at: tempURL, to: finalDest)
         } catch {

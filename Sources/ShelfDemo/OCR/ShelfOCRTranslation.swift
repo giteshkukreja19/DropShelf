@@ -187,7 +187,8 @@ struct ShelfOCRTranslationSettings: View {
                     // Older OS requires a SwiftUI-hosted session. Non-activating, compact and cancellable.
                     let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 78), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
                     p.isReleasedWhenClosed = false; p.title = "OCR Translation"
-                    p.contentView = NSHostingView(rootView: OCRLegacyTranslationView(source: a, target: b, job: self))
+                    ShelfPopupWindowAppearance.apply(to: p)
+                    p.contentView = NSHostingView(rootView: OCRLegacyTranslationView(source: a, target: b, job: self).shelfPopupSurface())
                     panel = p; p.center(); p.orderFrontRegardless()
                 }
             }
@@ -226,7 +227,7 @@ private struct OCRLegacyTranslationView: View {
     let source: Locale.Language, target: Locale.Language
     let job: OCRTranslationJob
     var body: some View {
-        HStack { ProgressView().controlSize(.small); Text("Translating…"); Spacer(); Button("Use Original") { job.cancel() } }.padding(14)
+        HStack { ProgressView().controlSize(.small); Text("Translating…"); Spacer(); Button("Use Original") { job.cancel() }.buttonStyle(ShelfGlassButton()) }.padding(14)
             .translationTask(source: source, target: target) { session in await job.translate(session) }
     }
 }

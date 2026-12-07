@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 final class CloudSharing {
@@ -7,27 +8,55 @@ final class CloudSharing {
 
     static let destinations = ["iCloud Drive", "Google Drive", "OneDrive"]
 
-    static func menu(target: AnyObject, action: Selector, enabled: Bool) -> NSMenuItem {
-        let parent = NSMenuItem(title: "Copy to Cloud", action: nil, keyEquivalent: "")
-        parent.image = NSImage(systemSymbolName: "icloud.and.arrow.up", accessibilityDescription: nil)
-        let submenu = NSMenu()
-        submenu.autoenablesItems = false
-        for name in destinations {
-            let row = NSMenuItem(title: name + "…", action: action, keyEquivalent: "")
-            row.target = target
-            row.representedObject = name
-            row.isEnabled = enabled
-            submenu.addItem(row)
+    static func addActions(to menu: NSMenu, target: AnyObject, action: Selector, enabled: Bool) {
+        let google = GoogleDriveCloud.shared, one = OneDriveCloud.shared, icloud = ICloudDrive.shared
+        var rows: [(String, String, String, Bool)] = []
+        if icloud.configured && icloud.enabled { rows.append(("Upload to iCloud Drive…", "iCloud Direct", "icloud.fill", icloud.busy)) }
+        if google.connected && google.enabled { rows.append(("Copy Google Drive Link…", "Google Drive Link", "link", google.busy)) }
+        if one.connected && one.enabled { rows.append(("Copy OneDrive Link…", "OneDrive Link", "cloud.fill", one.busy)) }
+        guard !rows.isEmpty else { return }
+        menu.addItem(.separator())
+        for (title, provider, symbol, busy) in rows {
+            let row = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            row.target = target; row.representedObject = provider
+            let mark: NSImage?
+            if provider.hasPrefix("Google") {
+                let renderer = ImageRenderer(content: DriveBrandMark().frame(width: 18, height: 18))
+                renderer.scale = 2; mark = renderer.nsImage
+            } else if provider.hasPrefix("OneDrive") {
+                let renderer = ImageRenderer(content: OneDriveProviderMark().frame(width: 18, height: 18))
+                renderer.scale = 2; mark = renderer.nsImage
+            } else {
+                let renderer = ImageRenderer(content: Image(systemName: symbol).font(.system(size: 16)).foregroundStyle(Color.blue).frame(width: 18, height: 18))
+                renderer.scale = 2; mark = renderer.nsImage
+            }
+            if let mark { mark.size = NSSize(width:18,height:18); mark.isTemplate = false; row.image = mark }
+            else { row.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+            row.isEnabled = enabled && !busy && ShelfCloudJob.shared.canStart
+            menu.addItem(row)
         }
-        parent.submenu = submenu
-        parent.isEnabled = enabled
-        return parent
     }
 
-    func copy(items: [ShelfItem], provider: String) {
+    func copy(items: [ShelfItem], provider: String, shelfID: UUID? = nil) {
         guard !busy else { return }
         let urls = items.compactMap { $0.fileURL }
         guard !urls.isEmpty else { return }
+        if let shelfID, ["Google Drive API", "Google Drive Link", "OneDrive API", "OneDrive Link", "iCloud Direct"].contains(provider) {
+            DispatchQueue.main.async { ShelfCloudJob.shared.prepare(shelfID: shelfID, provider: provider, urls: urls) }
+            return
+        }
+        if provider == "Google Drive API" || provider == "Google Drive Link" {
+            DispatchQueue.main.async { GoogleDriveCloud.shared.confirmUpload(urls, copyLink: provider == "Google Drive Link") }
+            return
+        }
+        if provider == "OneDrive API" || provider == "OneDrive Link" {
+            DispatchQueue.main.async { OneDriveCloud.shared.confirmUpload(urls, copyLink: provider == "OneDrive Link") }
+            return
+        }
+        if provider == "iCloud Direct" {
+            DispatchQueue.main.async { ICloudDrive.shared.upload(urls) }
+            return
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let cloud = home.appendingPathComponent("Library/CloudStorage", isDirectory: true)
         let fm = FileManager.default
@@ -64,7 +93,7 @@ final class CloudSharing {
                             errors.append(url.lastPathComponent + ": destination is inside source")
                             continue
                         }
-                        try fm.copyItem(at: url, to: target)
+                        try autoreleasepool { try fm.copyItem(at: url, to: target) }
                         copied.append(target)
                     } catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
                 }

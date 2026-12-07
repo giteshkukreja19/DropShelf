@@ -28,6 +28,11 @@ struct DocumentToolPanel: View {
     @State private var stitchGap = 0.0
     @State private var stitchBackground = "Transparent"
     @State private var dpi = 120.0
+    @State private var pdfQuality = 0.55
+    @State private var pdfWordMode = UserDefaults.standard.string(forKey: "pdf.wordMode") ?? "automatic"
+    @State private var compressionEstimate = ""
+    @State private var estimateBusy = false
+    @State private var estimateGeneration = UUID()
     @State private var password = ""
     @State private var busy = false
     @State private var choosing = false
@@ -40,8 +45,10 @@ struct DocumentToolPanel: View {
         self.action = action; self.manager = manager; self.shelfID = shelfID
         self.close = close; self.setBusy = setBusy; self.owner = owner; self.preset = preset
         _destination = State(initialValue: preset?.destination ?? .shelf)
+        _pdfWordMode = State(initialValue: preset?.wordMode ?? UserDefaults.standard.string(forKey: "pdf.wordMode") ?? "automatic")
         _folder = State(initialValue: preset?.folder)
-        _dpi = State(initialValue: Double(preset?.pdfDPI ?? 120))
+        _dpi = State(initialValue: 120)
+        _pdfQuality = State(initialValue: preset?.resolvedPDFCompressionQuality ?? 0.55)
         _stitchColumns = State(initialValue: min(12, max(1, preset?.stitchColumns ?? 1)))
         _stitchRows = State(initialValue: min(12, max(0, preset?.stitchRows ?? 0)))
         _stitchGap = State(initialValue: Double(min(100, max(0, preset?.stitchGap ?? 0))))
@@ -74,7 +81,7 @@ struct DocumentToolPanel: View {
     }
     private var valid: Bool {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !entries.isEmpty, !n.isEmpty, !n.hasPrefix("."), !n.contains("/"), !n.contains(":"), !n.contains("\u{0}"), n.utf8.count <= 200,
+        guard !entries.isEmpty, ActionOutputName.isValid(n),
               destination != .folder || folder != nil else { return false }
         if [.extractPages, .deletePages].contains(action) { return !pages.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if action == .stitch && stitchRows > 0 && entries.count > stitchRows * stitchColumns { return false }
@@ -83,23 +90,23 @@ struct DocumentToolPanel: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: action == .stitch ? 8 : 12) {
-            ActionPanelHeader(title: title, subtitle: "\(entries.count) \(entries.count == 1 ? "file" : "files") selected", symbol: action == .stitch ? "photo.on.rectangle.angled" : "doc.on.doc")
-                .measureToolHeight("header")
+            CompactActionHeader(title: title, subtitle: entries.count == 1 ? entries[0].url.lastPathComponent : "\(entries.count) files selected", busy: busy, valid: valid && !choosing, canCancel: cancellable && !cancelling, close: requestBack, run: run)
             ScrollView {
                 VStack(alignment: .leading, spacing: action == .stitch ? 8 : 12) {
                     if action == .stitch {
-                        Text("Drag or use arrows to reorder images.").font(.caption).foregroundStyle(.secondary)
-                        ScrollView {
-                            VStack(spacing: 3) {
-                                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                                    if index > 0 { Divider() }
-                                    documentRow(entry, index: index)
-                                }
-                            }.padding(6)
-                        }.frame(height: min(CGFloat(entries.count) * 32 + 12, 112))
-                            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack(spacing: 12) {
+                        HStack {
+                            Text("Image order").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(entries.count) images").font(.caption).foregroundStyle(.secondary)
+                        }
+                        StitchImageOrderList(count: entries.count) {
+                            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                                if index > 0 { Divider() }
+                                documentRow(entry, index: index)
+                            }
+                        }
+                        ActionPanelGroup {
+                            HStack(spacing: 8) {
                                 Text("Columns"); Spacer(minLength: 2)
                                 ModernSettingsMenu(title: "Columns", selection: $stitchColumns, options: (1...12).map { ($0, String($0)) })
                                 Text("Rows"); Spacer(minLength: 2)
@@ -108,13 +115,20 @@ struct DocumentToolPanel: View {
                             Divider()
                             HStack {
                                 Text("Spacing")
-                                Slider(value: Binding(get: { stitchGap }, set: { stitchGap = $0.rounded() }), in: 0...100).accessibilityLabel("Image spacing in pixels")
+                                Slider(value: $stitchGap, in: 0...100, step: 1).accessibilityLabel("Image spacing in pixels")
                                 TextField("Pixels", value: Binding(get: { Int(stitchGap) }, set: { stitchGap = Double(min(100, max(0, $0))) }), format: .number)
-                                    .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 46).accessibilityLabel("Image spacing pixels")
-                                Text("px").font(.caption)
+                                    .textFieldStyle(.plain).multilineTextAlignment(.trailing).monospacedDigit()
+                                    .padding(6).frame(width: 46)
+                                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                                    .accessibilityLabel("Image spacing pixels")
+                                Text("px").font(.caption).foregroundStyle(.secondary)
+                                Button { stitchGap = 0 } label: { Image(systemName: "arrow.counterclockwise").font(.caption) }
+                                    .buttonStyle(.plain).help("Remove spacing").accessibilityLabel("Set spacing to zero")
                             }
+                            Divider()
                             HStack { Text("Background"); Spacer(); ModernSettingsMenu(title: "Background", selection: $stitchBackground, options: ["Transparent", "White", "Black"].map { ($0, $0) }) }
-                            HStack { Text("Enhance image clarity"); Spacer(); Toggle("Enhance image clarity", isOn: $stitchEnhance).labelsHidden().toggleStyle(.switch) }
+                            Divider()
+                            HStack { Text("Enhance image clarity"); Spacer(); Toggle("Enhance image clarity", isOn: $stitchEnhance).labelsHidden().toggleStyle(ShelfNativeSwitchStyle()) }
                             Divider()
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -125,17 +139,18 @@ struct DocumentToolPanel: View {
                                 stitchPreview.frame(maxWidth: 150)
                             }
                             if stitchRows > 0 && entries.count > stitchRows * stitchColumns { Text("Increase rows or columns to fit every image.").foregroundStyle(.red).font(.caption) }
-                        }.padding(9).background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
-                    } else {
-                        if reorderable { Text("Drag the handles or use the arrows to change the document order.").font(.caption).foregroundStyle(.secondary) }
-                        ActionPanelGroup {
-                            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                                if index > 0 { Divider() }
-                                documentRow(entry, index: index)
-                            }
                         }
-                        if [.imagePDF, .combinedPDF].contains(action) {
-                            ActionPanelGroup { HStack { Text("Enhance image clarity"); Spacer(); Toggle("Enhance image clarity", isOn: $stitchEnhance).labelsHidden().toggleStyle(.switch) } }
+                    } else {
+                        if reorderable {
+                            Text("Drag the handles or use the arrows to change the document order.").font(.caption).foregroundStyle(.secondary)
+                            ActionPanelGroup {
+                                ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                                    if index > 0 { Divider() }
+                                    documentRow(entry, index: index)
+                                }
+                            }
+                        } else if entries.count > 1 {
+                            ActionPanelFileSummary(urls: entries.map(\.url))
                         }
                     }
                     if [.extractPages, .deletePages, .compressPDF, .protectPDF].contains(action) {
@@ -145,55 +160,41 @@ struct DocumentToolPanel: View {
                                 TextField("e.g. 3, 1, 5-7", text: $pages).textFieldStyle(.roundedBorder)
                                 Text("Use page numbers and ranges separated by commas.").font(.caption).foregroundStyle(.secondary)
                             } else if action == .compressPDF {
-                                HStack { Text("Resolution").font(.headline); Spacer(); Text("\(Int(dpi)) DPI").monospacedDigit().foregroundStyle(Color.accentColor) }
-                                Slider(value: $dpi, in: 72...200).accessibilityLabel("PDF resolution")
-                                HStack { Text("Smaller file"); Spacer(); Text("Higher quality") }.font(.caption).foregroundStyle(.secondary)
-                                Text("Rasterizes pages. Searchable text, links and forms may be lost. Output size is not guaranteed.").font(.caption).foregroundStyle(.secondary)
+                                HStack { Text("Compression"); Spacer(); ModernSettingsMenu(title: "Compression", selection: $pdfQuality, options: [(0.95, "High quality"), (0.55, "Balanced"), (0.2, "Smaller file")]) }
+                                Text("Optimizes embedded images without rasterizing whole pages. Text and annotation checks are required. PDF signatures may be invalidated.").font(.caption).foregroundStyle(.secondary)
                             } else {
                                 SecureField("Password for the new PDF", text: $password).textFieldStyle(.roundedBorder)
                                 Text("Keep your password safe. The original remains unchanged.").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
-                    if action != .stitch { outputOptions }
+                    if action == .pdfWord {
+                        ActionPanelGroup {
+                            HStack { Text("Conversion mode"); Spacer(); ModernSettingsMenu(title: "Conversion mode", selection: $pdfWordMode, options: [("automatic", "Automatic"), ("editable", "Editable Word"), ("appearance", "Preserve appearance")]) }
+                            Text(pdfWordMode == "editable" ? "Scanned pages become editable OCR text. Complex layout may change." : pdfWordMode == "appearance" ? "Pages are reproduced visually as images; text is not editable." : "Uses layout conversion for text PDFs and visual preservation for scanned PDFs.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    outputOptions
                     ActionPanelError(message: error)
                 }.padding(1).fixedSize(horizontal: false, vertical: true).measureToolHeight("body").disabled(busy || choosing)
             }
-            Divider()
-            VStack(spacing: 8) {
-            if action == .stitch { outputOptions.disabled(busy || choosing) }
-            if busy {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text(cancelling ? "Cancelling…" : "Processing…").foregroundStyle(.secondary)
-                    Spacer()
-                    if cancellable {
-                        Button("Cancel Processing") { cancelling = true; cancellation?.cancel() }.disabled(cancelling)
-                    }
-                }
-            } else {
-                ActionPanelFooter(title: title, busy: false, valid: valid && !choosing, close: requestBack, run: run)
-            }
-            }.measureToolHeight("footer")
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: dpi) { _ in estimateGeneration = UUID(); compressionEstimate = "" }
+        .onChange(of: pdfQuality) { _ in estimateGeneration = UUID(); compressionEstimate = "" }
         .onAppear { if preset != nil, !startedPreset { startedPreset = true; if valid { run() } } }
         .onReceive(NotificationCenter.default.publisher(for: .shelfToolBackRequested)) { event in
             if event.object as? UUID == shelfID { requestBack() }
         }
     }
+    private var folderOutput: Bool { action == .splitPDF || (action == .pdfWord && entries.count > 1) }
     private var outputOptions: some View {
         ActionPanelGroup {
-                        HStack {
-                            Text(action == .splitPDF ? "Folder name" : "Output name"); Spacer()
-                            TextField("Name", text: $name).textFieldStyle(.plain).multilineTextAlignment(.trailing)
-                                .padding(8).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                            if action != .splitPDF { Text(".\(ext)").foregroundStyle(.secondary) }
-                        }
+                        ActionOutputNameRow(label: folderOutput ? "Folder name" : "Output name", name: $name,
+                                            fileExtension: folderOutput ? "" : ext)
                         Divider()
-                        ActionOutputPicker(label: "Save to", destination: $destination,
+                        ActionOutputPicker(label: "Show output in", destination: $destination,
                                            folder: folder, choose: chooseFolder)
-                        Divider()
-                        ActionPanelSafety()
+
                     }
     }
     private var stitchPreview: some View {
@@ -269,6 +270,23 @@ struct DocumentToolPanel: View {
         }
     }
 
+    private func estimateCompression() {
+        guard let url = entries.first?.url, !estimateBusy else { return }
+        let generation = UUID(); estimateGeneration = generation; estimateBusy = true
+        let resolution = dpi, quality = pdfQuality
+        Task { @MainActor in
+            defer { estimateBusy = false }
+            do {
+                let estimate = try await Task.detached(priority: .utility) { () throws -> Int64 in
+                    guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0, let page = doc.page(at: 0)?.copy() as? PDFPage else { throw PDFToolkit.error("Cannot read first page.") }
+                    let sample = PDFDocument(); sample.insert(page, at: 0)
+                    let data = try PDFToolkit.compress(sample, dpi: CGFloat(resolution), quality: CGFloat(quality), cancelled: { false })
+                    return Int64(data.count) * Int64(doc.pageCount)
+                }.value
+                if estimateGeneration == generation { compressionEstimate = "Rough estimate: \(ShelfItem.format(bytes: estimate)) (first page × page count; actual may differ)." }
+            } catch { if estimateGeneration == generation { compressionEstimate = error.localizedDescription } }
+        }
+    }
     private func requestBack() {
         if choosing { ShelfFolderPicker.cancel(owner: owner.window); return }
         if busy { if cancellable { cancelling = true; cancellation?.cancel() }; return }
@@ -288,7 +306,7 @@ struct DocumentToolPanel: View {
                 let targetFolder = target == .shelf ? nil : try target.directory(chosen: chosenFolder)
                 let resolvedName = preset != nil && targetFolder != nil ? UniqueDestination.url(preferred: targetFolder!.appendingPathComponent(base).appendingPathExtension(ext)).deletingPathExtension().lastPathComponent : base
                 let outputs = try await SmartFileActions.performDocument(action, urls: inputs, name: resolvedName, folder: targetFolder,
-                    pages: pageSpec, dpi: resolution, password: secret, flag: flag, stitchColumns: stitchColumns, stitchRows: stitchRows, enhanceImages: stitchEnhance, stitchGap: Int(stitchGap), stitchBackground: stitchBackground, rotation: preset?.rotation ?? 90, wordMode: preset?.wordMode)
+                    pages: pageSpec, dpi: resolution, password: secret, flag: flag, stitchColumns: stitchColumns, stitchRows: stitchRows, enhanceImages: stitchEnhance, stitchGap: Int(stitchGap), stitchBackground: stitchBackground, rotation: preset?.rotation ?? 90, wordMode: action == .pdfWord ? pdfWordMode : preset?.wordMode, pdfQuality: pdfQuality)
                 // Once the write has committed, deliver the files even if a late cancel arrived.
                 if target == .shelf, manager.shelf(id: shelfID) != nil {
                     for url in outputs { _ = manager.addFile(url: url, to: shelfID) }
@@ -308,6 +326,32 @@ struct DocumentToolPanel: View {
             urls: urls,
             shelfID: shelfID
         )
+    }
+}
+
+// Short lists use the rows' actual intrinsic height. Only longer lists need
+// their own scroll viewport; the enclosing action panel still scrolls as usual.
+struct StitchImageOrderList<Content: View>: View {
+    let count: Int
+    @ViewBuilder let content: Content
+
+    private var rows: some View {
+        VStack(spacing: 3) { content }
+            .padding(6)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    var body: some View {
+        Group {
+            if count <= 4 {
+                rows
+            } else {
+                ScrollView { rows }
+                    .frame(height: 112)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 

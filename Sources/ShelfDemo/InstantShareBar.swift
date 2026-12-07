@@ -6,17 +6,23 @@ enum InstantActionCategory: String, CaseIterable {
     case general = "General", pdf = "PDF", image = "Images"
     var actions: [InstantActionKind] {
         switch self {
-        case .general: return [.airDrop, .messages, .mail, .whatsApp]
-        case .pdf: return [.airDrop, .messages, .mail, .whatsApp, .compressPDF, .mergePDF]
-        case .image: return [.airDrop, .messages, .mail, .whatsApp, .enhance]
+        case .general: return [.airDrop, .messages, .mail, .whatsApp, .googleDriveLink, .iCloudUpload, .oneDriveLink, .cleanApplication]
+        case .pdf: return [.airDrop, .messages, .mail, .whatsApp, .compressPDF, .mergePDF, .googleDriveLink, .iCloudUpload, .oneDriveLink]
+        case .image: return [.airDrop, .messages, .mail, .whatsApp, .enhance, .imageEditor, .googleDriveLink, .iCloudUpload, .oneDriveLink]
         }
     }
 }
 enum InstantActionKind: String, Hashable {
     case airDrop = "AirDrop", messages = "Messages", mail = "Mail", whatsApp = "WhatsApp"
     case compressPDF = "Compress PDF", mergePDF = "Merge PDFs", enhance = "Enhance Image Quality"
+    case imageEditor = "Smart Image Editor"
+    case googleDriveLink = "Copy Google Drive Link"
+    case oneDriveLink = "Copy OneDrive Link"
+    case iCloudUpload = "Upload to iCloud Drive"
+    case cleanApplication = "Clean Application"
     var symbol: String {
         switch self {
+        case .cleanApplication: return "trash"
         case .airDrop: return "wave.3.right"
         case .messages: return "message"
         case .mail: return "envelope"
@@ -24,9 +30,13 @@ enum InstantActionKind: String, Hashable {
         case .compressPDF: return "arrow.down.right.and.arrow.up.left"
         case .mergePDF: return "doc.on.doc"
         case .enhance: return "wand.and.stars"
+        case .imageEditor: return "slider.horizontal.3"
+        case .oneDriveLink: return "link"
+        case .googleDriveLink: return "link"
+        case .iCloudUpload: return "icloud.and.arrow.up"
         }
     }
-    var defaultEnabled: Bool { self != .compressPDF && self != .mergePDF }
+    var defaultEnabled: Bool { self != .cleanApplication && self != .compressPDF && self != .mergePDF && self != .imageEditor && self != .googleDriveLink && self != .iCloudUpload && self != .oneDriveLink }
     func key(_ category: InstantActionCategory) -> String { "shelf.instantAction.\(category.rawValue).\(rawValue)" }
 }
 enum InstantActionSelection {
@@ -36,35 +46,155 @@ enum InstantActionSelection {
     }
     static func save(_ selected: Set<InstantActionKind>, category: InstantActionCategory, defaults: UserDefaults = .standard) {
         let allowed = Set(category.actions.filter { selected.contains($0) }.prefix(maximum))
-        for action in category.actions { defaults.set(allowed.contains(action), forKey: action.key(category)) }
+        for action in category.actions {
+            let value = allowed.contains(action)
+            if (defaults.object(forKey: action.key(category)) as? Bool ?? action.defaultEnabled) != value {
+                defaults.set(value, forKey: action.key(category))
+            }
+        }
     }
 }
 struct InstantActionPreferenceGroup: View {
     let category: InstantActionCategory
     @State private var selected: Set<InstantActionKind>
+    @State private var presentedSlot: Int? = nil
     init(category: InstantActionCategory) {
         self.category = category
         _selected = State(initialValue: Set(InstantActionSelection.selected(category)))
     }
+    private var ordered: [InstantActionKind] {
+        category.actions.filter { selected.contains($0) }
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack { Text("Select up to four actions"); Spacer(); Text("\(selected.count)/4 selected") }.font(.caption).foregroundStyle(.secondary)
-            ForEach(category.actions, id: \.self) { action in
-                HStack {
-                    Label(action.rawValue, systemImage: action.symbol)
-                    Spacer(minLength: 8)
-                    Toggle(action.rawValue, isOn: Binding(get: { selected.contains(action) }, set: { value in
-                        if value { if selected.count < InstantActionSelection.maximum { selected.insert(action) } }
-                        else { selected.remove(action) }
-                        InstantActionSelection.save(selected, category: category)
-                    })).labelsHidden().toggleStyle(.switch)
-                        .disabled(!selected.contains(action) && selected.count >= InstantActionSelection.maximum)
+        VStack(spacing: 5) {
+            HStack(alignment: .top, spacing: 6) {
+                ForEach(0..<InstantActionSelection.maximum, id: \.self) { index in
+                    actionSlot(index)
+                        .frame(minWidth: 0, maxWidth: .infinity)
                 }
             }
-        }.onAppear {
-            selected = Set(InstantActionSelection.selected(category))
-            InstantActionSelection.save(selected, category: category)
+            .padding(.vertical, 7)
+            .padding(.horizontal, 6)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+            Text("\(selected.count) of \(InstantActionSelection.maximum) actions selected")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
+        .onAppear { selected = Set(InstantActionSelection.selected(category)) }
+    }
+    // Short names are presentation-only; raw values, preference keys, action
+    // menus, accessibility labels and floating Spark behavior stay unchanged.
+    private func slotTitle(_ action: InstantActionKind?) -> String {
+        guard let action else { return "Add action" }
+        switch action {
+        case .googleDriveLink: return "Google Drive"
+        case .oneDriveLink: return "OneDrive"
+        case .iCloudUpload: return "iCloud Drive"
+        case .enhance: return "Enhance Image"
+        case .imageEditor: return "Image Editor"
+        case .cleanApplication: return "Clean App"
+        default: return action.rawValue
+        }
+    }
+    private func actionSlot(_ index: Int) -> some View {
+        let action = index < ordered.count ? ordered[index] : nil
+        return Button {
+            presentedSlot = index
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: action?.symbol ?? "plus")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(action == nil ? Color.secondary : Color.primary)
+                    .frame(width: 38, height: 38)
+                    .background {
+                        if action != nil {
+                            RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.11))
+                        }
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color.secondary.opacity(action == nil ? 0.55 : 0.2),
+                                          style: StrokeStyle(lineWidth: 1, dash: action == nil ? [4, 3] : []))
+                    }
+                Text(slotTitle(action))
+                    .font(.caption)
+                    .foregroundStyle(action == nil ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(action.map { "Replace or remove \($0.rawValue)" } ?? "Add action")
+        .accessibilityLabel(action.map { "Replace or remove \($0.rawValue)" } ?? "Add action \(index + 1)")
+        .popover(isPresented: Binding(
+            get: { presentedSlot == index },
+            set: { if !$0 && presentedSlot == index { presentedSlot = nil } }
+        ), arrowEdge: .bottom) {
+            actionPicker(action)
+        }
+    }
+    private func actionPicker(_ action: InstantActionKind?) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(action == nil ? "Add action" : "Replace action")
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .padding(.horizontal, 6).padding(.bottom, 2)
+            ForEach(category.actions.filter { !selected.contains($0) }, id: \.self) { candidate in
+                Button {
+                    if let action { selected.remove(action) }
+                    guard selected.count < InstantActionSelection.maximum else { return }
+                    selected.insert(candidate)
+                    InstantActionSelection.save(selected, category: category)
+                    presentedSlot = nil
+                } label: {
+                    Label(candidate.rawValue, systemImage: candidate.symbol)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ShelfSparkPickerRowStyle())
+            }
+            if let action {
+                Divider()
+                Button(role: .destructive) {
+                    selected.remove(action)
+                    InstantActionSelection.save(selected, category: category)
+                    presentedSlot = nil
+                } label: {
+                    Label("Remove action", systemImage: "minus.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ShelfSparkPickerRowStyle())
+            }
+        }
+        .padding(6)
+        .frame(minWidth: 218, idealWidth: 230, maxWidth: 250)
+    }
+}
+
+private struct ShelfSparkPickerRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ShelfSparkPickerRow(label: configuration.label, pressed: configuration.isPressed)
+    }
+}
+
+private struct ShelfSparkPickerRow<Content: View>: View {
+    let label: Content
+    let pressed: Bool
+    @State private var hover = false
+    var body: some View {
+        label.background(Color.primary.opacity(pressed ? 0.14 : hover ? 0.075 : 0),
+                         in: RoundedRectangle(cornerRadius: 6))
+            .onHover { hover = $0 }
     }
 }
 
@@ -85,7 +215,7 @@ private struct InstantShareBar: View {
                 HStack(spacing: 8) {
                     ForEach(state.actions, id: \.self) { action in
                         switch action {
-                        case .enhance, .compressPDF, .mergePDF:
+                        case .enhance, .compressPDF, .mergePDF, .imageEditor, .googleDriveLink, .iCloudUpload, .oneDriveLink, .cleanApplication:
                             Button { state.tool(action) } label: {
                                 Image(systemName: action.symbol).frame(width: 34, height: 34)
                                     .background(.regularMaterial, in: Circle())
@@ -118,7 +248,6 @@ struct InstantActionsAnchor: NSViewRepresentable {
         context.coordinator.anchor = view
         context.coordinator.enabled = enabled
         context.coordinator.setValues(values, tool: tool)
-        context.coordinator.start()
         return view
     }
     func updateNSView(_ view: NSView, context: Context) {
@@ -130,7 +259,12 @@ struct InstantActionsAnchor: NSViewRepresentable {
     }
     @MainActor final class Coordinator {
         weak var anchor: NSView?
-        var enabled = false
+        var enabled = false {
+            didSet {
+                guard oldValue != enabled else { return }
+                if enabled { start() } else { stop() }
+            }
+        }
         private let state = InstantActionsState()
         private var timer: Timer?
         private var panel: NSPanel?
@@ -142,19 +276,37 @@ struct InstantActionsAnchor: NSViewRepresentable {
         private var lastBarHover = Date.distantPast
         func setValues(_ values: @escaping () -> [Any], tool: @escaping (InstantActionKind) -> Void) { state.values = values; state.tool = tool }
         func start() {
-            let t = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.tick() }
+            guard enabled, timer == nil else { return }
+            scheduleTick(after: 0.08)
+        }
+        private func scheduleTick(after interval: TimeInterval) {
+            guard enabled, timer == nil else { return }
+            // One-shot timer: if the coordinator disappears, there is no
+            // repeating run-loop source left behind. Retain fast hover updates.
+            let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.timer = nil
+                    self.tick()
+                    guard self.enabled else { return }
+                    let window = self.anchor?.window
+                    let visible = window?.isVisible == true && window?.isMiniaturized == false
+                    let near = window?.frame.insetBy(dx: -100, dy: -100).contains(NSEvent.mouseLocation) ?? false
+                    let delay = ShelfCorePolicy.sparkPollInterval(visible: visible, near: near, barVisible: self.panel?.isVisible == true)
+                    self.scheduleTick(after: delay)
+                }
             }
+            t.tolerance = interval * 0.25
             timer = t
             RunLoop.main.add(t, forMode: .common)
-            RunLoop.main.add(t, forMode: .eventTracking)
         }
         func stop() {
             timer?.invalidate(); timer = nil
-            hide(); panel = nil
+            hide(); panel?.contentView = nil; panel = nil
+            lastFrame = nil; lastNear = .distantPast; lastMouse = nil; needsFreshHover = true
         }
         private func hide() {
-            panel?.orderOut(nil)
+            if let panel, panel.isVisible { panel.orderOut(nil) }
             if state.expanded { state.expanded = false }
         }
         private func tick() {
@@ -178,13 +330,22 @@ struct InstantActionsAnchor: NSViewRepresentable {
             lastFrame = shelf
             guard Date().timeIntervalSince(lastMovement) >= 0.25 else { hide(); return }
             guard let screen = source.screen?.visibleFrame else { hide(); return }
+            // Do not classify every shelf item while the cursor is far from this shelf.
+            if !shelf.insetBy(dx: -12, dy: -12).contains(mouse), panel?.isVisible != true {
+                needsFreshHover = true; return
+            }
             let values = state.values()
             let urls = values.compactMap { $0 as? URL }.filter { $0.isFileURL }
             let allFiles = !urls.isEmpty && urls.count == values.count
             let category: InstantActionCategory = allFiles && urls.allSatisfy(SmartFileActions.image) ? .image : allFiles && urls.allSatisfy(SmartFileActions.pdf) ? .pdf : .general
             let actions = InstantActionSelection.selected(category).filter { action in
+                if action == .googleDriveLink { return allFiles && GoogleDriveCloud.shared.connected && GoogleDriveCloud.shared.enabled && !GoogleDriveCloud.shared.busy && ShelfCloudJob.shared.canStart }
+                if action == .oneDriveLink { return allFiles && OneDriveCloud.shared.connected && OneDriveCloud.shared.enabled && !OneDriveCloud.shared.busy && ShelfCloudJob.shared.canStart }
+                if action == .iCloudUpload { return allFiles && ICloudDrive.shared.configured && ICloudDrive.shared.enabled && !ICloudDrive.shared.busy && ShelfCloudJob.shared.canStart }
+                if action == .cleanApplication { return ShelfCleanupPolicy.isApplicationSelection(urls, itemCount: values.count) }
                 if action == .compressPDF { return urls.count == 1 }
                 if action == .mergePDF { return urls.count > 1 }
+                if action == .imageEditor { return urls.count == 1 && allFiles && ShelfImageEditorPreferences.enabled() }
                 return true
             }
             guard !actions.isEmpty else { hide(); needsFreshHover = true; return }
@@ -217,10 +378,11 @@ struct InstantActionsAnchor: NSViewRepresentable {
                 panel = p
             }
             guard let panel else { return }
-            panel.level = source.level
+            if panel.level != source.level { panel.level = source.level }
             if panel.frame != frame { panel.setFrame(frame, display: true) }
             if !panel.isVisible { panel.orderFrontRegardless() }
-            panel.ignoresMouseEvents = !(state.expanded ? frame : trigger).contains(mouse)
+            let ignoresMouse = !(state.expanded ? frame : trigger).contains(mouse)
+            if panel.ignoresMouseEvents != ignoresMouse { panel.ignoresMouseEvents = ignoresMouse }
             if trigger.contains(mouse) && !state.expanded { lastBarHover = Date(); state.expanded = true }
         }
     }

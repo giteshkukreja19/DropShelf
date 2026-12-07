@@ -25,9 +25,14 @@ struct ShelfItem: Identifiable, Equatable {
     /// Recursive total of bytes owned by a directory item. Populated lazily
     /// in the background by `ShelfManager.recomputeFolderSize` because
     /// `URLResourceKey.fileSizeKey` on a directory returns ~0 instead of the
-    /// content total. nil for files (which use `byteSize` directly) and for
+    /// content total. nil for regular files and for
     /// directories whose computation hasn't finished yet.
     let cachedFolderBytes: Int64?
+    // Snapshot read at admission/restore or by the existing background sweep.
+    // Rendering and sorting never ask the filesystem for the size.
+    let cachedFileBytes: Int64?
+    let savedBookmark: Data?
+    let unavailablePath: String?
 
     init(
         id: UUID = UUID(),
@@ -41,7 +46,10 @@ struct ShelfItem: Identifiable, Equatable {
         pageCount: Int? = nil,
         isDirectory: Bool = false,
         cachedFolderBytes: Int64? = nil,
-        translation: ShelfOCRMetadata? = nil
+        cachedFileBytes: Int64? = nil,
+        translation: ShelfOCRMetadata? = nil,
+        savedBookmark: Data? = nil,
+        unavailablePath: String? = nil
     ) {
         self.id = id
         self.type = type
@@ -55,6 +63,9 @@ struct ShelfItem: Identifiable, Equatable {
         self.pageCount = pageCount
         self.isDirectory = isDirectory
         self.cachedFolderBytes = cachedFolderBytes
+        self.cachedFileBytes = cachedFileBytes
+        self.savedBookmark = savedBookmark
+        self.unavailablePath = unavailablePath
     }
 
     func refreshingRetention(at date: Date = Date()) -> ShelfItem {
@@ -62,7 +73,23 @@ struct ShelfItem: Identifiable, Equatable {
                   thumbnail: thumbnail, thumbnailIsIcon: thumbnailIsIcon,
                   createdAt: date, pixelSize: pixelSize, pageCount: pageCount,
                   isDirectory: isDirectory, cachedFolderBytes: cachedFolderBytes,
-                  translation: translation)
+                  cachedFileBytes: cachedFileBytes, translation: translation, savedBookmark: savedBookmark, unavailablePath: unavailablePath)
+    }
+
+    func replacingFileBytes(_ bytes: Int64) -> ShelfItem {
+        ShelfItem(id: id, type: type, fileURL: fileURL, textContent: textContent,
+                  thumbnail: thumbnail, thumbnailIsIcon: thumbnailIsIcon,
+                  createdAt: createdAt, pixelSize: pixelSize, pageCount: pageCount,
+                  isDirectory: isDirectory, cachedFolderBytes: cachedFolderBytes,
+                  cachedFileBytes: bytes, translation: translation, savedBookmark: savedBookmark, unavailablePath: unavailablePath)
+    }
+
+    func replacingThumbnail(_ image: NSImage?, isIcon: Bool) -> ShelfItem {
+        ShelfItem(id: id, type: type, fileURL: fileURL, textContent: textContent,
+                  thumbnail: image, thumbnailIsIcon: isIcon,
+                  createdAt: createdAt, pixelSize: pixelSize, pageCount: pageCount,
+                  isDirectory: isDirectory, cachedFolderBytes: cachedFolderBytes,
+                  cachedFileBytes: cachedFileBytes, translation: translation, savedBookmark: savedBookmark, unavailablePath: unavailablePath)
     }
 
     var displayName: String {
@@ -75,6 +102,8 @@ struct ShelfItem: Identifiable, Equatable {
             return trimmed.isEmpty ? "Untitled Text" : String(trimmed.prefix(40))
         }
         if let url = fileURL { return url.lastPathComponent }
+        if let unavailablePath { return URL(fileURLWithPath: unavailablePath).lastPathComponent }
+        if savedBookmark != nil { return "Unavailable file" }
         if let text = textContent {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Untitled Text" : String(trimmed.prefix(40))
@@ -82,26 +111,19 @@ struct ShelfItem: Identifiable, Equatable {
         return "Untitled"
     }
 
-    /// Writes a pasted/dropped text snippet to a deterministic `.txt` file in
-    /// the system temp dir so the snippet has a real backing fileURL. That URL
+    /// Writes a pasted/dropped text snippet to an opaque `.txt` filename in
+    /// private app staging so the snippet has a real backing fileURL. That URL
     /// is what makes "Open" (TextEdit) and "Reveal in Finder" work for text
     /// items — both go through `NSWorkspace` APIs that need a file path. The
     /// content hash makes the path stable across re-pastes of the same text.
     static func writeTextToTemp(_ text: String) -> URL? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let firstLine = trimmed.components(separatedBy: .newlines).first ?? ""
-        let stem = String(firstLine.prefix(40))
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        let safeStem = stem.isEmpty ? "Snippet" : stem
-        let hash = SHA256.hash(data: Data(text.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined().prefix(8)
+        let data = Data(text.utf8)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         do {
-            let url = try ShelfWritableStorage.stagingDirectory().appendingPathComponent("\(safeStem)-\(hash).txt")
-            if !FileManager.default.fileExists(atPath: url.path) {
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            }
+            let url = try ShelfWritableStorage.stagingDirectory().appendingPathComponent("Snippet-\(hash).txt")
+            if ShelfWritableStorage.isStagedFile(url), (try? Data(contentsOf: url)) == data {
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            } else { try ShelfWritableStorage.writePrivate(data, to: url) }
             return url
         } catch {
             NSLog("Shelf: failed to write text snippet to temp: \(error)")
@@ -111,13 +133,12 @@ struct ShelfItem: Identifiable, Equatable {
 
     var byteSize: Int64? {
         if isDirectory { return cachedFolderBytes }
-        guard let url = fileURL,
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize else { return nil }
-        return Int64(size)
+        if type == .text, let textContent { return Int64(textContent.utf8.count) }
+        return cachedFileBytes
     }
 
     var displayMeta: String {
+        if fileURL == nil && (savedBookmark != nil || unavailablePath != nil) { return "File unavailable • reconnect and reopen DropShelf" }
         if isDirectory {
             if let bytes = cachedFolderBytes {
                 return Self.format(bytes: bytes)

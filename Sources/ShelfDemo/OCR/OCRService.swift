@@ -33,6 +33,7 @@ final class OCRService: ObservableObject {
     }
 
     private struct QueuedTask {
+        let token = UUID()
         let itemID: UUID
         let shelfID: UUID
         let job: Job
@@ -45,6 +46,7 @@ final class OCRService: ObservableObject {
     // MARK: - Public API
 
     func enqueueMakeSearchable(sourceItemID: UUID, shelfID: UUID, source: URL) {
+        guard progress[sourceItemID] == nil, inFlight?.itemID != sourceItemID else { return }
         queue.append(QueuedTask(
             itemID: sourceItemID, shelfID: shelfID,
             job: .makeSearchable(source: source)
@@ -59,6 +61,7 @@ final class OCRService: ObservableObject {
         source: URL,
         isPDF: Bool
     ) {
+        guard progress[sourceItemID] == nil, inFlight?.itemID != sourceItemID else { return }
         queue.append(QueuedTask(
             itemID: sourceItemID, shelfID: shelfID,
             job: isPDF ? .extractTextPDF(source: source) : .extractTextImage(source: source)
@@ -96,7 +99,8 @@ final class OCRService: ObservableObject {
     private func run(_ task: QueuedTask) async {
         let progressClosure: @Sendable (Double) -> Void = { [weak self] p in
             Task { @MainActor [weak self] in
-                self?.progress[task.itemID] = p
+                guard let self, self.inFlight?.token == task.token, self.progress[task.itemID] != nil else { return }
+                self.progress[task.itemID] = min(1, max(0, p))
             }
         }
 

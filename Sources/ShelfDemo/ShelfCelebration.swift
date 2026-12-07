@@ -34,8 +34,8 @@ enum ShelfCelebration {
             if close { source.orderOut(nil) }; return
         }
         let center = CGPoint(x: frame.width / 2, y: frame.height / 2)
-        let columns = max(5, min(16, Int(shelf.width / 22)))
-        let rows = max(3, min(12, Int(shelf.height / 22)))
+        let columns = max(5, min(10, Int(shelf.width / 28)))
+        let rows = max(3, min(8, Int(shelf.height / 28)))
         var pieces: [(CALayer, CGPoint)] = []
         CATransaction.begin()
         CATransaction.setDisableActions(true)

@@ -3,7 +3,53 @@ import SwiftUI
 
 protocol ShelfPanelMarker: AnyObject {}
 
+@MainActor final class ShelfLiveResizeDelegate: NSObject, NSWindowDelegate {
+    var minimumSize: (() -> NSSize?)?
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard sender.inLiveResize, let minimum = minimumSize?() else { return frameSize }
+        let visible = sender.screen?.visibleFrame.size ?? minimum
+        return NSSize(width: max(min(minimum.width, visible.width), frameSize.width),
+                      height: max(min(minimum.height, visible.height), frameSize.height))
+    }
+}
+
 final class FloatingPanel<Content: View>: NSPanel, ShelfPanelMarker {
+    let liveResizeDelegate = ShelfLiveResizeDelegate()
+    private weak var shelfBlur: NSVisualEffectView?
+    // Set only for independent action windows, not ordinary shelves.
+    var actionBack: (() -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if let actionBack, attachedSheet == nil, event.type == .keyDown {
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.keyCode == 53 || (modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
+                if !event.isARepeat { actionBack() }
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+
+    private func setBlurActive(_ active: Bool) {
+        let state: NSVisualEffectView.State = active ? .active : .inactive
+        if let blur = shelfBlur, blur.state != state { blur.state = state }
+    }
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        setBlurActive(false)
+    }
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        if place != .out { setBlurActive(true) }
+        super.order(place, relativeTo: otherWin)
+        if place == .out { setBlurActive(false) }
+    }
+
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        setBlurActive(true)
+        super.makeKeyAndOrderFront(sender)
+    }
     init(contentRect: NSRect, @ViewBuilder content: () -> Content) {
         super.init(
             contentRect: contentRect,
@@ -27,8 +73,9 @@ final class FloatingPanel<Content: View>: NSPanel, ShelfPanelMarker {
         isOpaque = false
         hasShadow = true
         animationBehavior = .utilityWindow
+        tabbingMode = .disallowed
 
-        let root = FloatingPanelRootView(frame: contentRect)
+        let root = FloatingPanelRootView(frame: NSRect(origin: .zero, size: contentRect.size))
         root.wantsLayer = true
         root.layer?.cornerRadius = 22
         root.layer?.cornerCurve = .continuous
@@ -42,11 +89,13 @@ final class FloatingPanel<Content: View>: NSPanel, ShelfPanelMarker {
         let blur = NSVisualEffectView()
         blur.material = .sidebar
         blur.blendingMode = .behindWindow
-        blur.state = .active
+        blur.state = .inactive
+        shelfBlur = blur
         blur.isEmphasized = false
         blur.appearance = nil
 
-        blur.translatesAutoresizingMaskIntoConstraints = false
+        blur.frame = root.bounds
+        blur.autoresizingMask = [.width, .height]
 
         let hosting = FirstMouseHostingView(
             rootView: FloatingPanelContent(content: content)
@@ -54,23 +103,13 @@ final class FloatingPanel<Content: View>: NSPanel, ShelfPanelMarker {
         // The app controls panel frames. Do not let the hosting view add
         // intrinsic/minimum content-size constraints during a tool morph.
         hosting.sizingOptions = []
-        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.frame = root.bounds
+        hosting.autoresizingMask = [.width, .height]
 
         root.addSubview(blur)
         root.addSubview(hosting)
 
-        NSLayoutConstraint.activate([
-            blur.topAnchor.constraint(equalTo: root.topAnchor),
-            blur.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            blur.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            blur.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
-            hosting.topAnchor.constraint(equalTo: root.topAnchor),
-            hosting.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            hosting.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-        ])
-
+        // Fixed-edge children resize with the panel without a constraint solve.
         contentView = root
     }
 

@@ -1,13 +1,11 @@
 import Foundation
+import ShelfMediaCore
 import ImageIO
 import UniformTypeIdentifiers
 
 /// Synchronous ImageIO-backed converter. Designed to be called from a
 /// background queue (the service handles dispatch).
 enum ImageConverter {
-    /// JPEG quality from the spec (0.9, sRGB).
-    private static let jpegQuality: CGFloat = 0.9
-
     /// Convert `source` to `target`. Writes next to the source; falls back
     /// to `~/Library/Caches/DropShelf/Converted` if the source dir refuses
     /// writes. Atomic: writes to a sibling `<name>.partXXXX.<ext>` and
@@ -16,7 +14,8 @@ enum ImageConverter {
     static func convert(
         source: URL,
         target: ConversionTarget,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        control: ShelfMediaWorkerClient.Control = .init()
     ) throws -> URL {
         guard target != .mp4 else {
             preconditionFailure("ImageConverter cannot produce mp4")
@@ -24,35 +23,43 @@ enum ImageConverter {
         guard fileManager.fileExists(atPath: source.path) else {
             throw ConversionError.sourceMissing
         }
-        guard let imageSource = CGImageSourceCreateWithURL(source as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
-        else {
-            throw ConversionError.sourceUnreadable
-        }
-
         let finalDestination = try resolveDestination(
             for: source, target: target, fileManager: fileManager
         )
 
-        // Atomic write: encode to a temp sibling, then rename.
-        let tempURL = finalDestination
-            .deletingPathExtension()
-            .appendingPathExtension("part\(UUID().uuidString.prefix(8))")
-            .appendingPathExtension(target.fileExtension)
-
-        let properties = makeProperties(for: target)
-
-        guard let dest = CGImageDestinationCreateWithURL(
-            tempURL as CFURL, target.imageDestinationUTI, 1, nil
-        ) else {
-            throw ConversionError.destinationUnwritable
-        }
-        CGImageDestinationAddImage(dest, cgImage, properties)
-        guard CGImageDestinationFinalize(dest) else {
+        // Create a private staging directory on the destination volume. Only
+        // this job owns it. The final move remains in the parent process.
+        try control.check()
+        let staging = finalDestination.deletingLastPathComponent()
+            .appendingPathComponent(".DropShelf-Image-" + UUID().uuidString, isDirectory: true)
+        do { try fileManager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+        catch { throw ConversionError.destinationUnwritable }
+        defer { try? fileManager.removeItem(at: staging) }
+        let tempURL = staging.appendingPathComponent("result").appendingPathExtension(target.fileExtension)
+        let request = MediaWorkerRequest.image(source: source, destination: tempURL, format: target.rawValue)
+        var response: MediaWorkerReply?
+        do { response = try ShelfMediaWorkerClient.run(request, control: control) }
+        catch is CancellationError { throw ConversionError.cancelled }
+        catch ShelfMediaWorkerClient.Failure.launch(_) { response = nil }
+        catch { throw ConversionError.encodingFailed(reason: error.localizedDescription) }
+        // In-process fallback for dev/tests and permission differences. Remove
+        // only our own unique staging output before retrying.
+        if response == nil || response?.status == .sourceMissing || response?.status == .sourceUnreadable || response?.status == .destinationUnwritable {
             try? fileManager.removeItem(at: tempURL)
-            throw ConversionError.encodingFailed(reason: "image encoder failed")
+            try control.check()
+            response = MediaOperations.perform(request)
         }
-
+        guard let reply = response else { throw ConversionError.encodingFailed(reason: "No media result.") }
+        switch reply.status {
+        case .success:
+            guard let values = try? tempURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { throw ConversionError.destinationUnwritable }
+        case .sourceMissing: throw ConversionError.sourceMissing
+        case .sourceUnreadable: throw ConversionError.sourceUnreadable
+        case .destinationUnwritable: throw ConversionError.destinationUnwritable
+        default: throw ConversionError.encodingFailed(reason: reply.reason ?? "Image encoder failed.")
+        }
+        try control.check()
         do {
             try fileManager.moveItem(at: tempURL, to: finalDestination)
         } catch {
@@ -63,18 +70,6 @@ enum ImageConverter {
     }
 
     // MARK: - Internals
-
-    private static func makeProperties(for target: ConversionTarget) -> CFDictionary? {
-        switch target {
-        case .jpeg:
-            let dict: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: jpegQuality
-            ]
-            return dict as CFDictionary
-        case .png, .mp4:
-            return nil
-        }
-    }
 
     private static func resolveDestination(
         for source: URL,

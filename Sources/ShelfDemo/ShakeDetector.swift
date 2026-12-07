@@ -10,6 +10,7 @@ import QuartzCore
 /// Security → Accessibility.
 final class ShakeDetector {
     var onShake: (() -> Void)?
+    var onFileDrag: ((Bool) -> Bool)?
     var shouldSuppress: (() -> Bool)?
     var shouldSuppressAutomatic: (() -> Bool)?
 
@@ -40,6 +41,11 @@ final class ShakeDetector {
     private let cooldown: CFTimeInterval = 0.8
 
     private var baseline: Int?
+    private var validatedChangeCount: Int?
+    private var cachedDragValidity = false
+    private var cachedFileURLDrag = false
+    private var lastValidationTime: CFTimeInterval = 0
+    private static let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map(NSPasteboard.PasteboardType.init(rawValue:))
     private var gesture = 0
     private var downPoint: NSPoint?
 
@@ -65,8 +71,13 @@ final class ShakeDetector {
     }
 
     private func resetGesture() {
+        _ = onFileDrag?(false)
         gesture += 1
         baseline = nil
+        validatedChangeCount = nil
+        cachedDragValidity = false
+        cachedFileURLDrag = false
+        lastValidationTime = 0
         downPoint = nil
         dragTimer?.invalidate()
         dragTimer = nil
@@ -84,6 +95,7 @@ final class ShakeDetector {
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
                 self?.checkFileDrag()
             }
+            timer.tolerance = 0.01
             dragTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         case .leftMouseUp:
@@ -94,7 +106,7 @@ final class ShakeDetector {
         }
     }
 
-    private func validFileDrag() -> Bool {
+    private func validFileDrag(force: Bool = false) -> Bool {
         guard let baseline, let downPoint,
               NSEvent.pressedMouseButtons & 1 != 0,
               shouldSuppress?() != true,
@@ -102,16 +114,31 @@ final class ShakeDetector {
         let point = NSEvent.mouseLocation
         guard hypot(point.x - downPoint.x, point.y - downPoint.y) > 4 else { return false }
         let board = NSPasteboard(name: .drag)
-        guard board.changeCount != baseline else { return false }
-        return board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ||
+        let changeCount = board.changeCount
+        guard changeCount != baseline else { return false }
+        let now = CACurrentMediaTime()
+        // Positive payloads remain valid for this drag/change count. Retry
+        // negative results periodically because providers can materialize lazily.
+        if !force, validatedChangeCount == changeCount,
+           cachedDragValidity || now - lastValidationTime < 0.10 {
+            return cachedDragValidity
+        }
+        validatedChangeCount = changeCount
+        lastValidationTime = now
+        cachedFileURLDrag = board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        cachedDragValidity = cachedFileURLDrag ||
             !WebDragLinks.read(board).isEmpty ||
             board.availableType(from: [.png, .tiff]) != nil ||
-            board.availableType(from: NSFilePromiseReceiver.readableDraggedTypes.map(NSPasteboard.PasteboardType.init(rawValue:))) != nil
+            board.availableType(from: Self.promiseTypes) != nil
+        return cachedDragValidity
     }
 
     private func checkFileDrag() {
         guard NSEvent.pressedMouseButtons & 1 != 0 else { resetGesture(); return }
-        guard !dragSummoned, validFileDrag() else {
+        let valid = validFileDrag()
+        let fileDrag = valid && cachedFileURLDrag
+        let claimed = onFileDrag?(fileDrag) == true
+        guard !dragSummoned, valid, !claimed else {
             dragStarted = nil
             samples.removeAll()
             return
@@ -128,10 +155,11 @@ final class ShakeDetector {
         let modified = (modifier == "Shift" && flags.contains(.shift)) || (modifier == "Option" && flags.contains(.option)) || (modifier == "Control" && flags.contains(.control))
         guard timed || modified || (shaken && detectShake() && now - lastShakeTime > cooldown) else { return }
         dragSummoned = true
+        // Keep the existing gesture timer alive until mouse-up for notch targeting.
         lastShakeTime = now
         let token = gesture
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.gesture == token, self.validFileDrag() else { return }
+            guard let self, self.gesture == token, self.validFileDrag(force: true) else { return }
             self.onShake?()
         }
     }
@@ -143,6 +171,8 @@ final class ShakeDetector {
         var legTravel: CGFloat = 0
         var lastDir: Int = 0
 
+        let travelThreshold = minTravelPerLeg
+        let reversalThreshold = minReversals
         for i in 1..<samples.count {
             let dx = samples[i].x - samples[i - 1].x
             let dir = dx > 0.5 ? 1 : (dx < -0.5 ? -1 : 0)
@@ -151,13 +181,13 @@ final class ShakeDetector {
             if dir == lastDir {
                 legTravel += abs(dx)
             } else {
-                if lastDir != 0 && legTravel >= minTravelPerLeg {
+                if lastDir != 0 && legTravel >= travelThreshold {
                     reversals += 1
                 }
                 legTravel = abs(dx)
                 lastDir = dir
             }
         }
-        return reversals >= minReversals
+        return reversals >= reversalThreshold
     }
 }

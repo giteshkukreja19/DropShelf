@@ -15,7 +15,6 @@ struct ImageToolPanel: View {
     @State private var width = "500"
     @State private var height = "500"
     @State private var quality = 0.75
-    @State private var enhance = false
     @State private var exportQuality = 1.0
     @State private var format = "png"
     @State private var destination: ShelfOutputDestination = .shelf
@@ -26,6 +25,23 @@ struct ImageToolPanel: View {
     @State private var choosingFolder = false
     @State private var busy = false
     @State private var error = ""
+    @State private var editedName: String?
+    private var defaultName: String {
+        guard urls.count == 1, let url = urls.first else { return "" }
+        let suffix: String
+        switch action {
+        case .resize: suffix = " (resized)"
+        case .compress: suffix = " (compressed)"
+        case .convertImage: suffix = " (converted)"
+        default: suffix = " (no metadata)"
+        }
+        return url.deletingPathExtension().lastPathComponent + suffix
+    }
+    private var nameValue: String { editedName ?? defaultName }
+    private var displayedExtension: String {
+        // Actual original-format encoder may choose a different extension for resize/metadata.
+        action == .convertImage ? format : ""
+    }
 
     private var title: String {
         switch action {
@@ -65,69 +81,74 @@ struct ImageToolPanel: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ActionPanelHeader(title: title, subtitle: urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) images selected", symbol: symbol)
-                .measureToolHeight("header")
+            CompactActionHeader(title: title, subtitle: urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) images selected", busy: busy, valid: valid, canCancel: !cancelling, close: requestBack, run: run)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ActionPanelGroup {
                         if action == .resize {
+                            HStack {
+                                Text("Size preset")
+                                Spacer()
+                                ModernSettingsMenu(title: "Size preset", selection: Binding<String>(get: {
+                                    switch (width, height) {
+                                    case ("500", "500"): return "500 × 500"
+                                    case ("1080", "1080"): return "1080 × 1080"
+                                    case ("1920", "1080"): return "1920 × 1080"
+                                    case ("1080", "1920"): return "1080 × 1920"
+                                    case ("3840", "2160"): return "3840 × 2160"
+                                    default: return "Custom"
+                                    }
+                                }, set: { value in
+                                    let parts = value.components(separatedBy: " × ")
+                                    if parts.count == 2 { width = parts[0]; height = parts[1] }
+                                }), options: ["Custom", "500 × 500", "1080 × 1080", "1920 × 1080", "1080 × 1920", "3840 × 2160"].map { ($0, $0) })
+                            }
+                            Divider()
                             numberField("Maximum width", value: $width)
                             Divider()
                             numberField("Maximum height", value: $height)
+                            Divider()
                             Toggle("Allow enlargement", isOn: $allowEnlargement).toggleStyle(.switch)
                             Text(resizeExplanation).font(.caption).foregroundStyle(.secondary)
                         } else if action == .compress {
-                            HStack {
-                                Text("Image quality")
-                                Spacer()
-                                Text("\(Int(quality * 100))%").font(.body.weight(.semibold).monospacedDigit())
+                            if supportsLossyCompression {
+                                HStack {
+                                    Text("Image quality \(Int(quality * 100))%").monospacedDigit()
+                                    Spacer(minLength: 6)
+                                    Text("10%").font(.caption).foregroundStyle(.secondary)
+                                    Slider(value: $quality, in: 0.1...1, step: 0.01).accessibilityLabel("Image quality")
+                                    Text("100%").font(.caption).foregroundStyle(.secondary)
+                                }
                             }
-                            Slider(value: $quality, in: 0.1...1).accessibilityLabel("JPEG quality")
-                            HStack { Text("Smaller file"); Spacer(); Text("Higher quality") }.font(.caption).foregroundStyle(.secondary)
-                            Text("Creates a JPEG copy. Output size may vary.").font(.caption).foregroundStyle(.secondary)
+                            Text(supportsLossyCompression ? "Lower quality reduces detail. Format and dimensions are retained." : "Lossless optimization. Image pixels and transparency are retained.")
+                                .font(.caption).foregroundStyle(.secondary)
                         } else if action == .convertImage {
                             HStack {
                                 Text("Output format"); Spacer()
-                                ModernSettingsMenu(title: "Output format", selection: $format, options: [("png", "PNG"), ("jpg", "JPEG"), ("heic", "HEIC"), ("tiff", "TIFF")])
+                                ModernSettingsMenu(title: "Output format", selection: $format, options: ImageActions.conversionFormats())
                             }
                         } else {
                             Label("Create a copy without the original embedded metadata.", systemImage: "tag.slash")
                         }
                     }
-                    if action != .metadata {
+                    if action == .convertImage && ["jpg", "heic"].contains(format) {
                         ActionPanelGroup {
-                            Toggle("Enhance image clarity", isOn: $enhance).toggleStyle(.switch)
-                            Text("Local sharpening. Does not restore lost detail.").font(.caption).foregroundStyle(.secondary)
-                            if action == .resize || (action == .convertImage && ["jpg", "heic"].contains(format)) {
-                                HStack { Text("Export quality"); Spacer(); Text("\(Int(exportQuality * 100))%").monospacedDigit() }
-                                Slider(value: $exportQuality, in: 0.1...1)
-                            }
-                            if action == .convertImage && ["png", "tiff"].contains(format) { Text("Lossless output; compression quality is not applicable.").font(.caption).foregroundStyle(.secondary) }
+                            HStack { Text("Image quality \(Int(exportQuality * 100))%").monospacedDigit(); Spacer(); Slider(value: $exportQuality, in: 0.1...1) }
                         }
                     }
                     ActionPanelGroup {
+                        ActionOutputNameRow(label: urls.count == 1 ? "Output name" : "Name prefix",
+                                            name: Binding(get: { nameValue }, set: { editedName = $0 }),
+                                            fileExtension: urls.count == 1 ? displayedExtension : "", optional: urls.count > 1)
+                        Divider()
                         ActionOutputPicker(label: "Show output in", destination: $destination,
                                            folder: outputFolder, choose: chooseOutputFolder)
-                        Divider()
-                        ActionPanelSafety()
+
                     }
                     ActionPanelError(message: error)
                 }.padding(1).fixedSize(horizontal: false, vertical: true).measureToolHeight("body").disabled(busy || choosingFolder)
             }
-            Divider()
-            Group {
-            if busy {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text(cancelling ? "Cancelling…" : "Processing…").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Cancel Processing", action: requestBack).disabled(cancelling)
-                }
-            } else {
-                ActionPanelFooter(title: buttonTitle, busy: false, valid: valid, close: requestBack, run: run)
-            }
-            }.measureToolHeight("footer")
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             guard !didLoadPreset else { return }; didLoadPreset = true
             if let preset {
@@ -140,8 +161,9 @@ struct ImageToolPanel: View {
             if event.object as? UUID == shelfID { requestBack() }
         }
     }
+    private var supportsLossyCompression: Bool { urls.contains { ["jpg", "jpeg", "heic", "heif", "webp"].contains($0.pathExtension.lowercased()) } }
     private var valid: Bool {
-        guard !choosingFolder else { return false }
+        guard !choosingFolder, ActionOutputName.isValid(nameValue, allowEmpty: urls.count > 1) else { return false }
         guard destination != .folder
             || outputFolder != nil
         else { return false }
@@ -190,23 +212,25 @@ struct ImageToolPanel: View {
         let h = Int(height.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 500
         let q = quality, f = format, enlarge = allowEnlargement
         let presetQuality = preset == nil ? exportQuality : q
-        let sharpen = enhance, resizeQuality = exportQuality
+        let resizeQuality = preset == nil ? 1.0 : q
         let target = destination, chosenFolder = outputFolder
+        let requestedName = preset == nil ? nameValue : ""
         Task { @MainActor in
             let result = await Task.detached(priority: .userInitiated) { () -> (outputs: [URL], errors: [String], cancelled: Bool) in
                 var outputs: [URL] = [], errors: [String] = []
                 do {
                     try flag.check()
                     let folder = try target.directory(chosen: chosenFolder)
-                    for url in inputs {
+                    for (index, url) in inputs.enumerated() {
+                        let outputName = ActionOutputName.requested(requestedName, index: index, count: inputs.count)
                         if flag.isCancelled() { break }
                         do {
                             let output: URL = try autoreleasepool {
                                 switch a {
-                                case .resize: return try ImageActions.resize(url: url, width: w, height: h, allowEnlargement: enlarge, folder: folder, enhance: sharpen, quality: resizeQuality)
-                                case .compress: return try ImageActions.compress(url: url, quality: q, folder: folder, enhance: sharpen)
-                                case .convertImage: return try ImageActions.convert(url: url, format: f, folder: folder, quality: presetQuality, enhance: sharpen)
-                                default: return try ImageActions.removeMetadata(url: url, folder: folder)
+                                case .resize: return try ImageActions.resize(url: url, width: w, height: h, allowEnlargement: enlarge, folder: folder, enhance: false, quality: resizeQuality, outputName: outputName)
+                                case .compress: return try ImageActions.compress(url: url, quality: q, folder: folder, outputName: outputName)
+                                case .convertImage: return try ImageActions.convert(url: url, format: f, folder: folder, quality: presetQuality, enhance: false, outputName: outputName)
+                                default: return try ImageActions.removeMetadata(url: url, folder: folder, outputName: outputName)
                                 }
                             }
                             outputs.append(output)

@@ -43,19 +43,13 @@ enum ShelfAutomationPreferences {
     static func favourites() -> [ShelfFavourite] { decode(ShelfFavourite.self, UserDefaults.standard.data(forKey: favouritesKey) ?? Data()) }
 }
 
-struct ShelfSmallButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Color.primary.opacity(configuration.isPressed ? 0.17 : 0.08), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
+typealias ShelfSmallButton = ShelfGlassButton
 
 struct ShelfSettingsInfo: View {
     let message: String
     @State private var showing = false
     var body: some View {
-        Button { showing.toggle() } label: {
+        Button { withTransaction(Transaction(animation: nil)) { showing.toggle() } } label: {
             Image(systemName: "info.circle").foregroundStyle(.secondary).frame(width: 18, height: 22)
         }
         .buttonStyle(.plain)
@@ -63,8 +57,9 @@ struct ShelfSettingsInfo: View {
         .help(message)
         .fixedSize()
         .popover(isPresented: $showing, arrowEdge: .trailing) {
-            Text(message).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
-                .frame(width: 280, alignment: .leading).padding(16)
+            Text(message).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                .frame(width: 260, alignment: .leading).padding(12)
+                .transaction { $0.animation = nil; $0.disablesAnimations = true }
         }
     }
 }
@@ -74,7 +69,6 @@ struct ShelfAutomationSettings: View {
     @AppStorage(ShelfAutomationPreferences.rulesKey) private var ruleData = Data()
     @AppStorage(ShelfAutomationPreferences.favouritesKey) private var favouriteData = Data()
     @State private var choosing = false
-    @AppStorage("shelf.monitor.status") private var monitorStatus = "Waiting for first scan…"
     private var rules: [ShelfFolderRule] { ShelfAutomationPreferences.decode(ShelfFolderRule.self, ruleData) }
     private var favourites: [ShelfFavourite] { ShelfAutomationPreferences.decode(ShelfFavourite.self, favouriteData) }
     private func update(_ rule: ShelfFolderRule) {
@@ -83,26 +77,29 @@ struct ShelfAutomationSettings: View {
         if let data = try? JSONEncoder().encode(rows) { ruleData = data }
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let savedRules = rules
+        let savedFavourites = favourites
+        VStack(alignment: .leading, spacing: 6) {
             if monitoring {
-                ForEach(rules) { rule in
+                ForEach(savedRules) { rule in
                     MonitorFolderRow(rule: rule, update: update, remove: {
                         if let data = try? JSONEncoder().encode(rules.filter { $0.id != rule.id }) { ruleData = data }
                     })
+                    if rule.id != savedRules.last?.id { Divider() }
                 }
-                if rules.isEmpty { Text("Add a folder to begin monitoring.").foregroundStyle(.secondary) }
+                if savedRules.isEmpty { Text("Add a folder to begin monitoring.").foregroundStyle(.secondary) }
             } else {
-                ForEach(favourites) { favourite in
+                ForEach(savedFavourites) { favourite in
                     HStack {
                         Image(systemName: "folder")
                         VStack(alignment: .leading) { Text(URL(fileURLWithPath: favourite.path).lastPathComponent); Text(favourite.path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
                         Spacer()
                         Button { if let data = try? JSONEncoder().encode(favourites.filter { $0.id != favourite.id }) { favouriteData = data } } label: { Image(systemName: "trash") }.buttonStyle(ShelfSmallButton()).accessibilityLabel("Remove favourite")
                     }
-                    Divider()
+                    if favourite.id != savedFavourites.last?.id { Divider() }
                 }
             }
-            HStack { Spacer(); Button(monitoring ? "Add Folder…" : "Add Favourite…") { choose() }.buttonStyle(ShelfSmallButton()).disabled(choosing); if !monitoring { ShelfSettingsInfo(message: "Saved destinations appear in Copy to and Move to. Files are never overwritten.") } }
+            HStack { if !monitoring && savedFavourites.isEmpty { Text("No saved locations").font(.caption).foregroundStyle(.secondary) }; Spacer(); Button(monitoring ? "Add Folder…" : "Add Favourite…") { choose() }.buttonStyle(ShelfSmallButton()).disabled(choosing); if !monitoring { ShelfSettingsInfo(message: "Saved destinations appear in Copy to and Move to. Files are never overwritten.") } }
         }
     }
     private func choose() {
@@ -163,7 +160,7 @@ struct ShelfSettingsActionMenu: View {
 @MainActor
 enum ShelfFavouriteMenu {
     static func make(title: String, symbol: String, target: AnyObject, selector: Selector, direct: Selector, enabled: Bool) -> NSMenuItem {
-        let favourites = ShelfAutomationPreferences.favourites()
+        let favourites = ShelfFavouriteItems.enabled ? ShelfAutomationPreferences.favourites() : []
         let item = NSMenuItem(title: title, action: direct, keyEquivalent: "")
         item.target = target; item.isEnabled = enabled
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -186,44 +183,42 @@ enum ShelfFavouriteMenu {
 
 private struct MonitorHelp: View {
     let text: String
-    @State private var open = false
-    var body: some View {
-        Button { open.toggle() } label: { Image(systemName: "info.circle").foregroundStyle(.secondary) }
-            .buttonStyle(.plain).accessibilityLabel("More information")
-            .popover(isPresented: $open) { Text(text).frame(width: 270, alignment: .leading).padding(16) }
-    }
+    var body: some View { ShelfSettingsInfo(message: text) }
 }
 private struct MonitorFolderRow: View {
     let rule: ShelfFolderRule
     let update: (ShelfFolderRule) -> Void
     let remove: () -> Void
-    @State private var details = false
     @State private var draft: ShelfFolderRule?
-    @State private var status = "Starting…"
+    @AppStorage private var status: String
+    @AppStorage("shelf.monitor.enabled") private var monitoringEnabled = true
+    init(rule: ShelfFolderRule, update: @escaping (ShelfFolderRule) -> Void, remove: @escaping () -> Void) {
+        self.rule = rule; self.update = update; self.remove = remove
+        _status = AppStorage(wrappedValue: "Starting…", "shelf.monitor.status." + rule.id.uuidString)
+    }
     private var name: String { URL(fileURLWithPath: rule.path).lastPathComponent }
     var body: some View {
         HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: rule.path)).resizable().frame(width: 38, height: 38)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                HStack(spacing: 5) {
-                    Circle().fill(rule.enabled && status == "Monitoring" ? Color.green : Color.red).frame(width: 7,height: 7)
-                    Text(rule.enabled ? status : "Stopped").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            Button { draft = rule; details = true } label: { Image(systemName: "info.circle") }.buttonStyle(.plain).accessibilityLabel("Folder options")
-            Toggle("Monitoring", isOn: Binding(get: { rule.enabled }, set: { value in var r = rule; r.enabled = value; update(r) })).labelsHidden().toggleStyle(.switch)
+            Button { draft = rule } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.fill").font(.system(size: 20)).foregroundStyle(.blue).frame(width: 28, height: 28)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(name).fontWeight(.medium).lineLimit(1)
+                        Text(rule.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 5) {
+                            Circle().fill(monitoringEnabled && rule.enabled && status == "Monitoring" ? Color.green : Color.secondary).frame(width: 7,height: 7)
+                            Text(monitoringEnabled && rule.enabled ? status : "Stopped").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Edit folder " + name)
+            Toggle("Monitoring", isOn: Binding(get: { rule.enabled }, set: { value in var r = rule; r.enabled = value; update(r) })).labelsHidden().toggleStyle(ShelfNativeSwitchStyle())
         }
-        .padding(10)
-        .task(id: rule) {
-            while !Task.isCancelled {
-                status = UserDefaults.standard.string(forKey: "shelf.monitor.status." + rule.id.uuidString) ?? "Starting…"
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
-        .sheet(isPresented: $details) {
-            if let initial = draft { MonitorFolderDetails(rule: initial, save: { update($0); details = false }, remove: { details = false; remove() }, cancel: { details = false }) }
+        .padding(.vertical, 5).padding(.horizontal, 3)
+        .sheet(item: $draft) { initial in
+            MonitorFolderDetails(rule: initial, save: { update($0); draft = nil }, remove: { draft = nil; remove() }, cancel: { draft = nil })
         }
     }
 }
@@ -234,8 +229,8 @@ private struct MonitorFolderDetails: View {
     let cancel: () -> Void
     @State private var confirm = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack { Text(URL(fileURLWithPath: rule.path).lastPathComponent).font(.headline); Spacer(); Toggle("Monitoring", isOn: $rule.enabled).labelsHidden().toggleStyle(.switch) }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack { Text(URL(fileURLWithPath: rule.path).lastPathComponent).font(.headline); Spacer(); Toggle("Monitoring", isOn: $rule.enabled).labelsHidden().toggleStyle(ShelfNativeSwitchStyle()) }
             HStack { Image(systemName: "folder.fill").foregroundStyle(.blue); Text(rule.path).lineLimit(1).truncationMode(.middle); Spacer(); Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: rule.path)]) } label: { Image(systemName: "arrow.right.circle.fill") }.buttonStyle(.plain) }
             Divider()
             Text("Options").font(.headline)
@@ -244,15 +239,15 @@ private struct MonitorFolderDetails: View {
             option("Delay processing", $rule.delayProcessing, "Wait at least 3 seconds after the last stable file is detected before delivering the batch.")
             Divider()
             Text("Folder Rules").font(.headline)
-            Picker("File types", selection: $rule.filter) { ForEach(["All files", "Images", "PDFs", "Documents"], id: \.self) { Text($0).tag($0) } }
-            HStack { TextField("Filename contains (optional)", text: $rule.nameContains); MonitorHelp(text: "Only collect files whose names contain this text. Leave empty to accept all names matching the file type.") }
+            HStack { Text("File types"); Spacer(); ModernSettingsMenu(title: "File types", selection: $rule.filter, options: ["All files", "Images", "PDFs", "Documents"].map { ($0, $0) }) }
+            HStack { TextField("Filename contains (optional)", text: $rule.nameContains).textFieldStyle(.roundedBorder); MonitorHelp(text: "Only collect files whose names contain this text. Leave empty to accept all names matching the file type.") }
             Divider()
             ShelfOrganizationSettings(rule: $rule)
-            HStack { Button("Delete", role: .destructive) { confirm = true }; Spacer(); Button("Cancel", action: cancel); Button("Done") { save(rule) }.keyboardShortcut(.defaultAction) }
-        }.padding(24).frame(width: 480)
+            HStack { Button("Delete", role: .destructive) { confirm = true }; Spacer(); Button("Cancel", action: cancel).buttonStyle(ShelfGlassButton()).keyboardShortcut(.cancelAction); Button("Done") { save(rule) }.buttonStyle(ShelfGlassButton(prominent: true)).keyboardShortcut(.defaultAction) }
+        }.padding(18).frame(width: 480)
         .confirmationDialog("Stop monitoring this folder? Your files will not be deleted.", isPresented: $confirm) { Button("Remove folder", role: .destructive, action: remove); Button("Cancel", role: .cancel) {} }
     }
     private func option(_ title: String, _ value: Binding<Bool>, _ help: String) -> some View {
-        HStack { Text(title); Spacer(); Toggle(title, isOn: value).labelsHidden().toggleStyle(.switch); MonitorHelp(text: help) }
+        HStack { Text(title); MonitorHelp(text: help); Spacer(); Toggle(title, isOn: value).labelsHidden().toggleStyle(ShelfNativeSwitchStyle()) }
     }
 }

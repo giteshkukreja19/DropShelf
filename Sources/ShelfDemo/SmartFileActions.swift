@@ -11,15 +11,39 @@ enum SmartFileActions {
         case pdfWord = "Convert PDF to Word (.docx)…"
         case mergePDF = "Merge PDFs…", combinedPDF = "Create Combined PDF…", imagePDF = "Create PDF…", mergeWord = "Merge Word Documents…", rotatePDF = "Rotate PDF Pages 90°…", extractPDF = "Extract PDF Text…", wordText = "Extract Word Text…", stitch = "Stitch Images…", resize = "Resize Images…", compress = "Compress Images…", metadata = "Remove Image Metadata", convertImage = "Convert Image Format…"
     }
+    static func cleanActionLabel(_ label: String) -> String {
+        if label.hasSuffix("…") { return String(label.dropLast()).trimmingCharacters(in: .whitespaces) }
+        if label.hasSuffix("...") { return String(label.dropLast(3)).trimmingCharacters(in: .whitespaces) }
+        return label
+    }
+    static func cleanMenuLabels(_ menu: NSMenu) {
+        for item in menu.items {
+            item.title = cleanActionLabel(item.title)
+            if let submenu = item.submenu { cleanMenuLabels(submenu) }
+        }
+    }
     static func files(_ items: [ShelfItem]) -> [URL] {
         items.compactMap(\.fileURL).filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
     }
     nonisolated static func image(_ u: URL) -> Bool { UTType(filenameExtension: u.pathExtension)?.conforms(to: .image) == true }
     nonisolated static func pdf(_ u: URL) -> Bool { u.pathExtension.lowercased() == "pdf" }
     static func word(_ u: URL) -> Bool { u.pathExtension.lowercased() == "docx" }
+    // Both item-level and shelf-level menus use this common eligibility check.
+    static func editableImage(_ items: [ShelfItem]) -> URL? {
+        guard ShelfImageEditorPreferences.enabled(), items.count == 1, let url = files(items).first,
+              image(url) || items[0].type == .image || url.pathExtension.lowercased() == "dropshelfimage" else { return nil }
+        return url
+    }
+    static func openImageEditor(_ items: [ShelfItem], manager: ShelfManager, shelfID: UUID) {
+        guard let url = editableImage(items) else { return }
+        ShelfBasicImageEditor.open(url) { [weak manager] result in
+            if let manager, manager.shelf(id: shelfID) != nil { _ = manager.addFile(url: result, to: shelfID) }
+            else { NSWorkspace.shared.activateFileViewerSelecting([result]) }
+        }
+    }
     static func options(_ urls: [URL]) -> [Action] {
         guard !urls.isEmpty else { return [] }
-        if urls.allSatisfy(pdf) { return (urls.count > 1 ? [.mergePDF] : []) + [.rotatePDF, .extractPDF] + (urls.count == 1 ? [.splitPDF, .extractPages, .deletePages, .compressPDF, .protectPDF, .pdfWord] : []) }
+        if urls.allSatisfy(pdf) { return (urls.count > 1 ? [.mergePDF, .pdfWord] : []) + [.rotatePDF, .extractPDF] + (urls.count == 1 ? [.splitPDF, .extractPages, .deletePages, .compressPDF, .protectPDF, .pdfWord] : []) }
         if urls.allSatisfy(word) { return (urls.count > 1 ? [.mergeWord] : []) + [.wordText, .wordPDF] }
         if urls.allSatisfy(image) { return [.imagePDF, .resize, .compress, .convertImage, .metadata] + (urls.count > 1 ? [.stitch] : []) }
         if urls.count > 1 && urls.allSatisfy({ pdf($0) || image($0) }) { return [.combinedPDF] }
@@ -30,6 +54,7 @@ enum SmartFileActions {
         let actions = urls.count == items.count ? options(urls) : []
         let archiveURLs = items.compactMap(\.fileURL)
         let canArchive = !items.isEmpty && archiveURLs.count == items.count && archiveURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+        let editorURL = editableImage(items)
         var appended = false
         do {
             let presets = ShelfCustomAction.load().filter { preset in
@@ -47,9 +72,12 @@ enum SmartFileActions {
                 if !actions.isEmpty { menu.addItem(.separator()) }
             }
         }
-        if !actions.isEmpty { let heading = NSMenuItem(title: urls.allSatisfy(image) ? "Image Actions" : "Document Actions", action: nil, keyEquivalent: ""); heading.isEnabled = false; menu.addItem(heading) }
+        if !actions.isEmpty {
+            let heading = NSMenuItem(title: editorURL != nil || urls.allSatisfy(image) ? "Image Actions" : "Document Actions", action: nil, keyEquivalent: "")
+            heading.isEnabled = false; menu.addItem(heading)
+        }
         for action in actions {
-            let row = NSMenuItem(title: action.rawValue, action: selector, keyEquivalent: "")
+            let row = NSMenuItem(title: cleanActionLabel(action.rawValue), action: selector, keyEquivalent: "")
             row.target = target
             row.representedObject = action.rawValue
             row.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
@@ -57,10 +85,26 @@ enum SmartFileActions {
         }
         if appended || !actions.isEmpty { menu.addItem(.separator()) }
         if urls.count == items.count { ShelfPhaseOneActions.append(to: menu, urls: urls, target: target, selector: selector) }
+        if let editorURL {
+            let title = editorURL.pathExtension.lowercased() == "dropshelfimage" ? "Open Image Project…" : "Smart Image Editor…"
+            let row = NSMenuItem(title: cleanActionLabel(title), action: selector, keyEquivalent: "")
+            row.target = target; row.representedObject = "editor:image"
+            row.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+            // Insert beside background removal and enhancement, before the section separator.
+            if let heading = menu.items.lastIndex(where: { $0.title == "More File Actions" }) {
+                var index = heading + 1
+                while index < menu.items.count && !menu.items[index].isSeparatorItem { index += 1 }
+                menu.insertItem(row, at: index)
+            } else {
+                let heading = NSMenuItem(title: "More File Actions", action: nil, keyEquivalent: "")
+                heading.isEnabled = false; menu.addItem(heading); menu.addItem(row); menu.addItem(.separator())
+            }
+        }
         let general = NSMenuItem(title: "General Actions", action: nil, keyEquivalent: ""); general.isEnabled = false; menu.addItem(general)
     }
     static func run(_ sender: NSMenuItem, items: [ShelfItem], manager: ShelfManager, shelfID: UUID) {
         guard let raw = sender.representedObject as? String else { return }
+        if raw == "editor:image" { openImageEditor(items, manager: manager, shelfID: shelfID); return }
         let urls = files(items)
         if raw.hasPrefix("phase1:") { if urls.count == items.count { ShelfPhaseOneActions.run(raw, urls: urls, manager: manager, shelfID: shelfID) }; return }
         if let preset = ShelfCustomAction.load().first(where: { $0.id.uuidString == raw && $0.enabled }) {
@@ -96,16 +140,31 @@ enum SmartFileActions {
     // Output is always a new file. The selected folder is optional; the default
     // is a fresh app-owned directory, never the source folder or a stale save location.
     static func performDocument(_ action: Action, urls: [URL], name: String, folder: URL?, pages: String,
-                                dpi: Double, password: String, flag: DocumentCancellation, stitchColumns: Int = 1, stitchRows: Int = 0, enhanceImages: Bool = false, stitchGap: Int = 0, stitchBackground: String = "Transparent", rotation: Int = 90, wordMode: String? = nil) async throws -> [URL] {
+                                dpi: Double, password: String, flag: DocumentCancellation, stitchColumns: Int = 1, stitchRows: Int = 0, enhanceImages: Bool = false, stitchGap: Int = 0, stitchBackground: String = "Transparent", rotation: Int = 90, wordMode: String? = nil, pdfQuality: Double = 0.55) async throws -> [URL] {
         try flag.check()
         guard !urls.isEmpty, options(urls).contains(action) else { throw PDFToolkit.error("No compatible files selected.") }
         let base = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty, !base.hasPrefix("."), !base.contains("/"), !base.contains(":"), !base.contains("\u{0}"), base.utf8.count <= 200 else {
+        guard ActionOutputName.isValid(base) else {
             throw PDFToolkit.error("Enter a valid output name.")
         }
         let root = try folder ?? ShelfWritableStorage.newFolder("Output")
         let ext = documentExtension(action)
         let dest = root.appendingPathComponent(base.lowercased().hasSuffix("." + ext) ? base : base + "." + ext)
+        if action == .pdfWord, urls.count > 1 {
+            let output = root.appendingPathComponent(base, isDirectory: true)
+            return try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+                var generated: [URL] = []; var complete = false
+                defer { if !complete { for url in generated { try? FileManager.default.removeItem(at: url) }; try? FileManager.default.removeItem(at: output) } }
+                for (index, url) in urls.enumerated() {
+                    try flag.check()
+                    let dest = output.appendingPathComponent("\(index + 1)-\(url.deletingPathExtension().lastPathComponent).docx")
+                    let data = try autoreleasepool { try PDFWordConverter.convert(url, modeOverride: wordMode, cancelled: flag.isCancelled) }
+                    try flag.check(); try ShelfWritableStorage.commit(data, to: dest); generated.append(dest)
+                }
+                complete = true; return generated
+            }.value
+        }
         if action == .splitPDF, let url = urls.first {
             let output = root.appendingPathComponent(base, isDirectory: true)
             return try await Task.detached(priority: .userInitiated) {
@@ -125,7 +184,7 @@ enum SmartFileActions {
                 for i in 0..<doc.pageCount {
                     try flag.check()
                     let file = output.appendingPathComponent("Page-\(i + 1).pdf")
-                    try ShelfWritableStorage.commit(PDFToolkit.subset(doc, indices: [i]), to: file)
+                    try ShelfWritableStorage.commit(PDFToolkit.subset(doc, indices: [i], cancelled: flag.isCancelled), to: file)
                     generated.append(file)
                     guard PDFDocument(url: file)?.pageCount == 1 else { throw PDFToolkit.error("Invalid split output.") }
                 }
@@ -152,14 +211,15 @@ enum SmartFileActions {
                 switch action {
                 case .extractPages, .deletePages:
                     let chosen = try PDFToolkit.pages(pages, count: doc.pageCount)
-                    let indices = action == .deletePages ? (0..<doc.pageCount).filter { !chosen.contains($0) } : chosen
-                    return try PDFToolkit.subset(doc, indices: indices)
+                    let chosenSet = Set(chosen)
+                    let indices = action == .deletePages ? (0..<doc.pageCount).filter { !chosenSet.contains($0) } : chosen
+                    return try PDFToolkit.subset(doc, indices: indices, cancelled: flag.isCancelled)
                 case .compressPDF:
                     guard (72...200).contains(dpi) else { throw PDFToolkit.error("Choose a resolution from 72 to 200 DPI.") }
-                    let bytes = try PDFToolkit.compress(doc, dpi: CGFloat(dpi), quality: 0.55, cancelled: { flag.isCancelled() })
+                    let bytes = try PDFToolkit.compress(doc, dpi: CGFloat(dpi), quality: CGFloat(min(0.95, max(0.15, pdfQuality))), cancelled: { flag.isCancelled() })
                     guard PDFDocument(data: bytes)?.pageCount == doc.pageCount else { throw PDFToolkit.error("Invalid compressed output.") }
                     if let size = try? urls[0].resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes.count >= size {
-                        throw PDFToolkit.error("Compressed copy is not smaller. Try a lower resolution.")
+                        throw PDFToolkit.error("Already optimized at this setting. Try stronger compression; no larger copy was created.")
                     }
                     return bytes
                 case .protectPDF:

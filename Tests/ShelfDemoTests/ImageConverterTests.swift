@@ -52,6 +52,20 @@ final class ImageConverterTests: XCTestCase {
         XCTAssertEqual(type, UTType.jpeg.identifier)
     }
 
+    func testOrientedJPEGConvertsToUprightPNG() throws {
+        let source = tempDir.appendingPathComponent("rotated.jpg")
+        let color = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 20, height: 10, bitsPerComponent: 8, bytesPerRow: 0, space: color, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        ctx.setFillColor(NSColor.red.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        let image = try XCTUnwrap(ctx.makeImage())
+        let encoder = try XCTUnwrap(CGImageDestinationCreateWithURL(source as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(encoder, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(encoder))
+        let result = try ImageConverter.convert(source: source, target: .png)
+        let decoded = try XCTUnwrap(CGImageSourceCreateWithURL(result as CFURL, nil))
+        XCTAssertEqual(ImageActions.orientedSize(of: decoded), ShelfPixelSize(width: 10, height: 20))
+    }
+
     func test_png_to_jpeg_collision_appends_suffix() throws {
         let src = try makeSyntheticPNG(named: "input")
         // Pre-occupy "input.jpg".

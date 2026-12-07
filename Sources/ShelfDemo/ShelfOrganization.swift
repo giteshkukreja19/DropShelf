@@ -107,6 +107,7 @@ struct ShelfOrganizationSettings: View {
     @State private var showing = false
     @State private var history = false
     @State private var message = ""
+    @State private var previewing = false
     private var config: Binding<ShelfOrganizationRule> { Binding(get: { rule.organization ?? ShelfOrganizationRule() }, set: { rule.organization = $0 }) }
     var body: some View {
         HStack { Text("Automatic organization"); Spacer(); Button((rule.organization?.action ?? "Collect only") + "…") { showing = true }.buttonStyle(ShelfSmallButton()); Button { history = true } label: { Image(systemName: "clock.arrow.circlepath") }.buttonStyle(.plain).help("Organization history") }
@@ -121,7 +122,20 @@ struct ShelfOrganizationSettings: View {
                     HStack { Text("Size (MB)"); TextField("Min", value: config.minimumMB, format: .number); TextField("Max (0 = any)", value: config.maximumMB, format: .number) }
                     HStack { Text("Minimum age (days)"); TextField("0", value: config.minimumAgeDays, format: .number) }
                     Text("Only newly detected stable files are processed. Move changes the original location; other actions preserve it.").font(.caption).foregroundStyle(.secondary)
-                    Button("Preview matching files") { let urls = (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: rule.path), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []; let matches = urls.filter { ShelfOrganization.matches($0, config.wrappedValue) }; message = "\(matches.count) matches in the top-level folder. Preview only: " + matches.prefix(5).map(\.lastPathComponent).joined(separator: ", ") }
+                    Button(previewing ? "Checking…" : "Preview matching files") {
+                        let path = rule.path, criteria = config.wrappedValue
+                        previewing = true
+                        Task { @MainActor in
+                            message = await Task.detached(priority: .utility) {
+                                do {
+                                    let urls = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                                    let matches = urls.filter { ShelfOrganization.matches($0, criteria) }
+                                    return "\(matches.count) matches in the top-level folder. Preview only: " + matches.prefix(5).map(\.lastPathComponent).joined(separator: ", ")
+                                } catch { return "Cannot read folder: " + error.localizedDescription }
+                            }.value
+                            previewing = false
+                        }
+                    }.disabled(previewing)
                     Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(4)
                 }
                 HStack { Spacer(); Button("Done") { showing = false }.keyboardShortcut(.defaultAction).disabled(config.wrappedValue.action != "Collect only" && config.wrappedValue.destination.isEmpty) }

@@ -29,15 +29,53 @@ final class ShelfItemActions: NSObject {
         self.ocrService = ocrService
     }
 
-    @objc func trimVideo() {
-        guard #available(macOS 15.0, *), selectedItems.count == 1,
-              let url = selectedItems.first?.fileURL, ShelfTrimWindow.supports(url) else { return }
-        ShelfTrimWindow.open(url) { [weak manager = self.manager, shelfID = self.shelfID] result in
+    @objc func extractArchive() {
+        guard let manager else { return }
+        ShelfArchivePanel.open(items: selectedItems, manager: manager, shelfID: shelfID, operation: .extract)
+    }
+    @objc func convertArchive() {
+        guard let manager else { return }
+        ShelfArchivePanel.open(items: selectedItems, manager: manager, shelfID: shelfID, operation: .convert)
+    }
+
+    @objc func editImagePreview() {
+        guard let manager else { return }
+        SmartFileActions.openImageEditor(selectedItems, manager: manager, shelfID: shelfID)
+    }
+    @objc func playInIsland() {
+        guard selectedItems.count == 1, let url = item.fileURL else { return }
+        NotchIsland.shared.load(url)
+    }
+
+    @objc func trimVideo() { openVideo(captions: false) }
+    @objc func addCaptions() { openVideo(captions: true) }
+    private func openVideo(captions: Bool) {
+        guard #available(macOS 15.0, *) else {return}
+        let urls=selectedItems.compactMap(\.fileURL)
+        guard urls.count==selectedItems.count, !urls.isEmpty, urls.contains(where:{ShelfTrimWindow.supports($0)}), urls.allSatisfy({ShelfTrimWindow.supports($0) || ((try? $0.resourceValues(forKeys:[.contentTypeKey]).contentType)?.conforms(to:.image)==true)}) else{return}
+        ShelfTrimWindow.open(urls, captions: captions) { [weak manager = self.manager, shelfID = self.shelfID] result in
             if let manager, manager.shelf(id: shelfID) != nil { _ = manager.addFile(url: result, to: shelfID) }
             else { NSWorkspace.shared.activateFileViewerSelecting([result]) }
         }
     }
 
+    @objc func organizePDFPages() {
+        let urls = selectedItems.compactMap(\.fileURL)
+        guard urls.count == selectedItems.count, !urls.isEmpty, urls.allSatisfy({ $0.pathExtension.lowercased() == "pdf" }) else { return }
+        ShelfPDFOrganizer.open(urls) { [weak manager = self.manager, shelfID = self.shelfID] results in
+            if let manager, manager.shelf(id: shelfID) != nil { for url in results { _ = manager.addFile(url: url, to: shelfID) } }
+            else { NSWorkspace.shared.activateFileViewerSelecting(results) }
+        }
+    }
+    @objc func reviewRecognizedText() {
+        guard let text = item.textContent else { return }
+        ShelfTextReview.open(original: item.translation?.original ?? text, translated: item.translation == nil ? nil : text)
+    }
+    @objc func editSubtitleFile() {
+        guard let url = item.fileURL, url.pathExtension.lowercased() == "srt" else { return }
+        do { let text = try String(contentsOf: url, encoding: .utf8); ShelfTextReview.open(original: text, translated: nil, subtitle: true) }
+        catch { ShelfDataLocation.alert("Subtitle editor", error.localizedDescription) }
+    }
     @objc func toggleFavouriteItem() { ShelfFavouriteItems.toggle(item) }
 
     @objc func smartAction(_ sender: NSMenuItem) {
@@ -68,7 +106,7 @@ final class ShelfItemActions: NSObject {
         guard let manager else { return }
         let urls = manager.items(of: shelfID).compactMap { $0.fileURL }
         let start = (item.fileURL.flatMap { urls.firstIndex(of: $0) }) ?? 0
-        QuickLookController.shared.show(startingAt: start)
+        QuickLookController.shared.show(startingAt: start, urls: urls)
     }
 
     @objc func copySelectedToFolder() { transferSelected(move: false) }
@@ -137,31 +175,17 @@ final class ShelfItemActions: NSObject {
 
     @objc func copyToCloud(_ sender: NSMenuItem) {
         guard let provider = sender.representedObject as? String else { return }
-        CloudSharing.shared.copy(items: selectedItems.isEmpty ? [item] : selectedItems, provider: provider)
+        CloudSharing.shared.copy(items: selectedItems.isEmpty ? [item] : selectedItems, provider: provider, shelfID: shelfID)
+    }
+
+    @objc func cleanApplication() {
+        guard let manager else { return }
+        ShelfCleanupPanel.open(items: selectedItems.isEmpty ? [item] : selectedItems, manager: manager, shelfID: shelfID, cleanApp: true)
     }
 
     @objc func moveToTrash() {
-        guard let url = item.fileURL else {
-            // Text snippet (or any item missing a file) — just drop the row;
-            // record an undo snapshot so Cmd-Z can restore it without needing
-            // to round-trip through the Trash.
-            manager?.captureTrashUndo(items: [item], trashedURLs: [:], in: shelfID)
-            manager?.removeItem(id: item.id, from: shelfID)
-            return
-        }
-        let itemID = item.id
-        let shelfRef = shelfID
-        let snapshotItem = item
-        NSWorkspace.shared.recycle([url]) { [weak self] trashed, _ in
-            Task { @MainActor in
-                self?.manager?.captureTrashUndo(
-                    items: [snapshotItem],
-                    trashedURLs: trashed,
-                    in: shelfRef
-                )
-                self?.manager?.removeItem(id: itemID, from: shelfRef)
-            }
-        }
+        guard let manager else { return }
+        ShelfCleanupPanel.open(items: selectedItems.isEmpty ? [item] : selectedItems, manager: manager, shelfID: shelfID, cleanApp: false)
     }
 
     @objc func rename() {
@@ -355,7 +379,29 @@ enum ShelfContextMenu {
         ql.target = actions
         ql.isEnabled = hasFile
         menu.addItem(ql)
+        if let url = SmartFileActions.editableImage(selectedItems) {
+            let title = url.pathExtension.lowercased() == "dropshelfimage" ? "Open Image Project…" : "Smart Image Editor…"
+            let edit = NSMenuItem(title: title, action: #selector(ShelfItemActions.editImagePreview), keyEquivalent: "")
+            edit.target = actions; edit.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil); menu.addItem(edit)
+        }
+        if selectedItems.count == 1, NotchIsland.shared.enabled, let url = item.fileURL,
+           let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .audio) || type.conforms(to: .movie) {
+            let play = NSMenuItem(title: "Play in Dynamic Island", action: #selector(ShelfItemActions.playInIsland), keyEquivalent: "")
+            play.target = actions; play.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: nil); menu.addItem(play)
+        }
 
+        if !selectedItems.isEmpty, selectedItems.allSatisfy({ $0.fileURL?.pathExtension.lowercased() == "pdf" }) {
+            let entry = NSMenuItem(title: "Organize PDF Pages…", action: #selector(ShelfItemActions.organizePDFPages), keyEquivalent: "")
+            entry.target = actions; entry.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil); menu.addItem(entry)
+        }
+        if selectedItems.count == 1, item.type == .text, item.textContent != nil {
+            let entry = NSMenuItem(title: "Review / Export Text…", action: #selector(ShelfItemActions.reviewRecognizedText), keyEquivalent: "")
+            entry.target = actions; menu.addItem(entry)
+        }
+        if selectedItems.count == 1, item.fileURL?.pathExtension.lowercased() == "srt" {
+            let entry = NSMenuItem(title: "Edit Subtitles…", action: #selector(ShelfItemActions.editSubtitleFile), keyEquivalent: "")
+            entry.target = actions; menu.addItem(entry)
+        }
         // Copy
         let copy = NSMenuItem(
             title: L("Copy"),
@@ -399,9 +445,9 @@ enum ShelfContextMenu {
         shareGroup.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
         let shareMenu = NSMenu()
         shareMenu.addItem(share)
-        shareMenu.addItem(CloudSharing.menu(target: actions, action: #selector(ShelfItemActions.copyToCloud), enabled: hasFile || actions.selectedItems.contains { $0.fileURL != nil }))
         shareGroup.submenu = shareMenu
         menu.addItem(shareGroup)
+        CloudSharing.addActions(to: menu, target: actions, action: #selector(ShelfItemActions.copyToCloud), enabled: hasFile || actions.selectedItems.contains { $0.fileURL != nil })
 
         menu.addItem(.separator())
 
@@ -419,13 +465,22 @@ enum ShelfContextMenu {
 
         menu.addItem(.separator())
 
-        // Move to Trash
+        let chosen = selectedItems.isEmpty ? [item] : selectedItems
+        if ShelfCleanupPanel.canClean(chosen) {
+            let clean = NSMenuItem(title: "Clean Application…", action: #selector(ShelfItemActions.cleanApplication), keyEquivalent: "")
+            clean.target = actions
+            clean.image = NSImage(systemSymbolName: "app.badge.checkmark", accessibilityDescription: nil)
+            menu.addItem(clean)
+        }
+        // Move actual files to the system Bin, not just remove shelf entries.
         let trash = NSMenuItem(
             title: L("Move to Trash"),
             action: #selector(ShelfItemActions.moveToTrash),
             keyEquivalent: ""
         )
         trash.target = actions
+        trash.isEnabled = chosen.contains { $0.fileURL != nil }
+        trash.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
         menu.addItem(trash)
 
         menu.addItem(.separator())
@@ -440,6 +495,7 @@ enum ShelfContextMenu {
         menu.addItem(allActions)
         ShelfActionPreferences.apply(to: menu, submenu: allActions)
 
+        SmartFileActions.cleanMenuLabels(menu)
         return menu
     }
 
@@ -502,11 +558,22 @@ enum ShelfContextMenu {
     ) -> NSMenu {
         let menu = NSMenu()
         SmartFileActions.append(to: menu, items: actions.selectedItems, target: actions, selector: #selector(ShelfItemActions.smartAction(_:)))
-        if #available(macOS 15.0, *), actions.selectedItems.count == 1,
-           let url = actions.selectedItems.first?.fileURL, ShelfTrimWindow.supports(url) {
-            let trim = NSMenuItem(title: "Trim Video…", action: #selector(ShelfItemActions.trimVideo), keyEquivalent: "")
+        let archiveInputs = actions.selectedItems.compactMap(\.fileURL)
+        if archiveInputs.count == actions.selectedItems.count, ShelfArchiveFormat.eligible(archiveInputs) {
+            if ShelfArchiveFormat.canExtract(archiveInputs) {
+                let extract = NSMenuItem(title: "Extract Archive…", action: #selector(ShelfItemActions.extractArchive), keyEquivalent: "")
+                extract.target = actions; extract.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil); menu.addItem(extract)
+            }
+            let convert = NSMenuItem(title: "Convert Archive…", action: #selector(ShelfItemActions.convertArchive), keyEquivalent: "")
+            convert.target = actions; convert.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil); menu.addItem(convert)
+        }
+        let editURLs=actions.selectedItems.compactMap(\.fileURL)
+        if #available(macOS 15.0, *), editURLs.count==actions.selectedItems.count, editURLs.contains(where:{ShelfTrimWindow.supports($0)}), editURLs.allSatisfy({ShelfTrimWindow.supports($0) || ((try? $0.resourceValues(forKeys:[.contentTypeKey]).contentType)?.conforms(to:.image)==true)}) {
+            let trim = NSMenuItem(title: "Edit Video…", action: #selector(ShelfItemActions.trimVideo), keyEquivalent: "")
             trim.target = actions; trim.image = NSImage(systemSymbolName: "scissors", accessibilityDescription: nil)
             menu.addItem(trim)
+            let caption = NSMenuItem(title: "Add Captions…", action: #selector(ShelfItemActions.addCaptions), keyEquivalent: "")
+            caption.target = actions; caption.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: nil); menu.addItem(caption)
         }
 
         if let submenu = ConversionMenu.makeSubmenu(

@@ -192,6 +192,20 @@ doc.save(sys.argv[2])
         }
         guard foundText else { throw PDFToolkit.error("No editable text found in this PDF.") }
         if cancelled() { throw CancellationError() }
+        return try packageParagraphs(paragraphs, cancelled: cancelled)
+    }
+
+    static func textDocument(_ text: String) throws -> Data {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let paragraphs = normalized.components(separatedBy: "\n").map { line -> String in
+            let runs = line.components(separatedBy: "\t").map { part in
+                "<w:r><w:t xml:space=\"preserve\">\(xml(part))</w:t></w:r>"
+            }.joined(separator: "<w:r><w:tab/></w:r>")
+            return "<w:p>" + runs + "</w:p>"
+        }
+        return try packageParagraphs(paragraphs, cancelled: { Task.isCancelled })
+    }
+    private static func packageParagraphs(_ paragraphs: [String], cancelled: () -> Bool) throws -> Data {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)

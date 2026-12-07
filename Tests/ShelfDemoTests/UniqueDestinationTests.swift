@@ -53,3 +53,29 @@ final class UniqueDestinationTests: XCTestCase {
         )
     }
 }
+
+extension UniqueDestinationTests {
+    func testActionOutputNameValidationAndExtensions() throws {
+        for invalid in ["", "..", ".hidden", "../outside", "a/b", "a:b", "a\\b", "a\nB"] {
+            XCTAssertFalse(ActionOutputName.isValid(invalid), invalid)
+        }
+        XCTAssertTrue(ActionOutputName.isValid("", allowEmpty: true))
+        XCTAssertTrue(ActionOutputName.isValid("Report 2026"))
+        XCTAssertEqual(ActionOutputName.stem("Report.XLSX", extension: "xlsx"), "Report")
+        XCTAssertEqual(ActionOutputName.requested("Report", index: 1, count: 3), "Report-2")
+        XCTAssertNil(ActionOutputName.requested("", index: 0, count: 2))
+    }
+    func testActionOutputNamesDoNotReplaceExistingFiles() throws {
+        let original = tempDir.appendingPathComponent("Report.xlsx")
+        try Data([1]).write(to: original)
+        let next = try ActionOutputName.destination(folder: tempDir, name: "Report.xlsx", fallback: "unused", extension: "xlsx")
+        XCTAssertEqual(next.lastPathComponent, "Report (1).xlsx")
+        let generated = tempDir.appendingPathComponent("staged.xlsx")
+        try Data([2]).write(to: generated)
+        let renamed = try ActionOutputName.rename(generated, to: "Report")
+        XCTAssertEqual(renamed, next)
+        XCTAssertEqual(try Data(contentsOf: original), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: renamed), Data([2]))
+        XCTAssertThrowsError(try ActionOutputName.rename(renamed, to: "../outside"))
+    }
+}

@@ -63,11 +63,11 @@ enum VideoConverter {
         export.outputFileType = .mp4
         export.shouldOptimizeForNetworkUse = true
 
-        // Poll progress at ~10 Hz (AVAssetExportSession has no KVO-friendly
-        // progress prior to iOS 18 / macOS 15; polling is the documented path).
+        // Progress is display-only. Coalesce wakeups at 4 Hz; encoder and output
+        // quality are unchanged. Completion still publishes 100% immediately.
         let queue = DispatchQueue(label: "shelfdemo.video.progress")
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(75))
         timer.setEventHandler { [weak export] in
             guard let export else { return }
             let p = Double(export.progress)
